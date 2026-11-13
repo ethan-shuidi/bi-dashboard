@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import copy
 import json
 import os
 import time
@@ -100,6 +101,8 @@ from app import (
     _record_performance_quality,
     _reset_lingxing_mcp_metadata_cache,
     _lingxing_upstream_priority,
+    _lingxing_store_source,
+    _lingxing_store_source_message,
     _strategy_campaign_data_quality,
     ad_report_type,
     fetch_mcp_product_performance,
@@ -109,6 +112,7 @@ from app import (
     amazon_strategy_board_payload,
     lingxing_mcp_call,
     lingxing_mcp_raw,
+    lingxing_mcp_keys,
     lingxing_mcp_shop_rows,
     product_performance_typed_clicks_present,
     validate_strategy_series,
@@ -514,6 +518,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         environment = {
             "LINGXING_APP_ID": "test-app-id",
             "LINGXING_APP_SECRET": "test-app-secret",
+            "LINGXING_MCP_KEY": "test-mcp-key",
             "LINGXING_SIDS_JSON": "{}",
         }
         requests = (
@@ -531,6 +536,63 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 502)
                     self.assertEqual(response.headers["content-type"].split(";")[0], "application/json")
                     self.assertIn("access token not match", response.json()["detail"])
+
+    def test_store_catalog_uses_mcp_metadata_only_after_openapi_auth_failure(self):
+        openapi_error = RuntimeError("LingXing token request failed: app authentication failed")
+        mcp_rows = [{
+            "sid": 101,
+            "country": "US",
+            "alias": "US shop",
+            "profile_id": "profile-1",
+            "real_status": 1,
+        }]
+        openapi_mock = AsyncMock(side_effect=openapi_error)
+        mcp_mock = AsyncMock(return_value=mcp_rows)
+
+        async def fetch_twice():
+            async with app_module._lingxing_store_lock:
+                app_module._lingxing_store_source.set(None)
+            first = await app_module.lingxing_store_rows()
+            source_after_first = _lingxing_store_source_message()
+            second = await app_module.lingxing_store_rows()
+            return first, source_after_first, second
+
+        with patch.dict(os.environ, {"LINGXING_MCP_KEY": "test-mcp-key"}), \
+             patch.object(app_module, "_lingxing_openapi_store_rows", new=openapi_mock), \
+             patch.object(app_module, "lingxing_mcp_shop_rows", new=mcp_mock):
+            first, source_after_first, second = asyncio.run(fetch_twice())
+
+        self.assertEqual(openapi_mock.await_count, 1)
+        self.assertEqual(mcp_mock.await_count, 1)
+        self.assertEqual(first, second)
+        self.assertEqual(first[0]["country"], "美国")
+        self.assertEqual(first[0]["has_ads_setting"], 1)
+        self.assertEqual(first[0]["_store_source"], "mcp")
+        self.assertEqual(source_after_first["store_catalog_source"], "mcp_fallback")
+        self.assertIn("业务数据口径不变", source_after_first["store_catalog_notice"])
+
+    def test_store_catalog_failure_does_not_fallback_on_business_errors(self):
+        openapi_error = RuntimeError("LingXing token request failed: invalid business response")
+        mcp_mock = AsyncMock(return_value=[{"sid": 101, "country": "US"}])
+
+        with patch.dict(os.environ, {"LINGXING_MCP_KEY": "test-mcp-key"}), \
+             patch.object(app_module, "_lingxing_openapi_store_rows", new=AsyncMock(side_effect=openapi_error)), \
+             patch.object(app_module, "lingxing_mcp_shop_rows", new=mcp_mock):
+            with self.assertRaisesRegex(RuntimeError, "invalid business response"):
+                asyncio.run(app_module.lingxing_store_rows())
+        mcp_mock.assert_not_awaited()
+
+    def test_lingxing_mcp_key_pool_includes_four_independent_keys(self):
+        environment = {
+            "LINGXING_MCP_KEY": "key-one",
+            "LINGXING_API_KEY2": "key-two",
+            "LINGXING_API_KEY3": "key-three",
+            "LINGXING_API_KEY4": "key-four",
+        }
+        with patch.dict(os.environ, environment):
+            self.assertEqual(lingxing_mcp_keys(), [
+                "key-one", "key-two", "key-three", "key-four",
+            ])
 
     def test_mcp_product_performance_preserves_ad_type_clicks(self):
         action_response = mcp_response({
@@ -1144,7 +1206,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
                 ))
         fallback.assert_not_called()
 
-    def test_strategy_board_rate_limit_uses_uncached_openapi_partial_fallback(self):
+    def test_strategy_board_rate_limit_fails_closed_without_openapi_fallback(self):
         incomplete = CampaignReportResult(
             rows=[],
             expected=None,
@@ -1153,53 +1215,16 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
             complete=False,
             error="LingXing MCP request failed: 认证请求过于频繁，请稍后重试",
         )
-        detail_rows = [{
-            "campaign_id": "openapi-sp", "campaign_name": "OpenAPI SP",
-            "ads_type": "SP", "clicks": 10, "spends": 2.0,
-            "sales": 8.0, "orders": 1, "sales_volume_quantity": 2,
-        }]
-        metadata_rows = [{
-            "campaign_id": "openapi-sp", "campaign_name": "OpenAPI SP",
-            "ads_type": "SP",
-        }]
-        fallback = AsyncMock(side_effect=[detail_rows, metadata_rows])
-        database = create_engine(
-            "sqlite://",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        Base.metadata.create_all(database, tables=[
-            app_module.AmazonCampaignAssignment.__table__,
-            app_module.AmazonCampaignStrategy.__table__,
-            app_module.AmazonStrategyNote.__table__,
-        ])
-        factory = sessionmaker(bind=database, expire_on_commit=False)
+        fallback = AsyncMock()
         with patch.dict(os.environ, {"LINGXING_MCP_KEY": "test-key"}), \
-             patch.object(app_module, "_engine", database), \
-             patch.object(app_module, "_session_factory", factory), \
              patch("app.fetch_mcp_campaign_report", new=AsyncMock(return_value=incomplete)), \
              patch("app.fetch_ad_reports_range", new=fallback):
-            result = asyncio.run(amazon_strategy_board_payload(
-                date(2026, 10, 5), date(2026, 10, 11),
-                ["美国"], {"US": {"sid": 14292}}, [],
-            ))
-
-        self.assertEqual(fallback.await_count, 2)
-        quality = result["data_quality"]
-        self.assertTrue(quality["degraded"])
-        self.assertTrue(quality["partial"])
-        self.assertEqual(quality["degraded_reason"], "mcp_rate_limited")
-        self.assertFalse(quality["complete"])
-        self.assertFalse(quality["campaign_inventory_complete"])
-        self.assertFalse(quality["cacheable"])
-        self.assertEqual(quality["source"], "openapi_fallback")
-        self.assertEqual(quality["type_counts"]["SP"], 1)
-        self.assertEqual(quality["type_counts"]["SB"], 0)
-        self.assertIn("SB/SBV/SD", quality["notice"])
-        campaigns = [campaign for group in result["strategies"] for campaign in group["campaigns"]]
-        self.assertEqual(len(campaigns), 1)
-        self.assertEqual(campaigns[0]["campaign_name"], "OpenAPI SP")
-        self.assertEqual(campaigns[0]["clicks"], 10)
+            with self.assertRaisesRegex(RuntimeError, "已阻止降级展示"):
+                asyncio.run(amazon_strategy_board_payload(
+                    date(2026, 10, 5), date(2026, 10, 11),
+                    ["美国"], {"US": {"sid": 14292}}, [],
+                ))
+        fallback.assert_not_called()
         self.assertFalse(_amazon_cache)
 
     def test_openapi_product_fallback_is_never_marked_complete(self):
@@ -1213,7 +1238,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertFalse(result["complete"])
         self.assertTrue(result["typed_clicks_present"])
 
-    def test_mcp_rate_limit_falls_back_to_openapi_with_degraded_quality(self):
+    def test_mcp_rate_limit_fails_closed_without_openapi_fallback(self):
         fallback = AsyncMock(return_value={"data": {"list": [{"asin": "B0TEST0001", "volume": 1, "net_amount": 10, "spend": 2}]}})
         quality = {}
 
@@ -1228,17 +1253,14 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
              patch("app.lingxing_mcp_key", return_value="test-key"), \
              patch("app.fetch_mcp_product_performance", new=AsyncMock(side_effect=error)), \
              patch("app.lingxing_post", new=fallback):
-            rows = asyncio.run(call())
+            with self.assertRaisesRegex(RuntimeError, "已阻止降级展示"):
+                asyncio.run(call())
 
-        fallback.assert_awaited_once()
-        self.assertEqual(len(rows), 1)
+        fallback.assert_not_awaited()
         result = _performance_data_quality(quality)
-        self.assertEqual(result["source"], "openapi_fallback")
-        self.assertFalse(result["mcp_ok"])
+        self.assertEqual(result["source"], "mcp")
         self.assertFalse(result["complete"])
-        self.assertTrue(result["degraded"])
-        self.assertEqual(result["degraded_reason"], "mcp_rate_limited")
-        self.assertIn("OpenAPI 降级数据", result["notice"])
+        self.assertIn("已阻止降级展示", result["errors"][0])
 
     def test_mcp_non_rate_limit_product_failure_fails_closed(self):
         fallback = AsyncMock(return_value={"data": {"list": [{"asin": "B0TEST0001", "volume": 1}]}})
@@ -1265,21 +1287,18 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertFalse(result["complete"])
         self.assertFalse(result["degraded"])
 
-    def test_amazon_dashboard_returns_degraded_rows_on_product_rate_limit(self):
+    def test_amazon_dashboard_fails_closed_on_product_rate_limit(self):
         env = {
-            "LINGXING_APP_ID": "test-id",
-            "LINGXING_APP_SECRET": "test-secret",
-            "LINGXING_SIDS_JSON": json.dumps({"US": {"sid": 101}}),
             "LINGXING_MCP_KEY": "test-key",
+            "LINGXING_SIDS_JSON": json.dumps({"US": {"sid": 101}}),
         }
         error = RuntimeError("LingXing MCP request failed: 认证请求过于频繁，请稍后重试")
-        fallback = AsyncMock(return_value={"data": {"list": [{"asin": next(iter(ASIN_MAPPING["US"])), "volume": 1, "net_amount": 10, "spend": 2}]}})
+        fallback = AsyncMock()
         with patch.dict(os.environ, env), \
-             patch("app.lingxing_mcp_key", return_value="test-key"), \
              patch("app.fetch_mcp_product_performance", new=AsyncMock(side_effect=error)), \
              patch("app.lingxing_post", new=fallback), \
              patch("app.amazon_data_source_mapping_snapshot", return_value=ASIN_MAPPING), \
-             TestClient(app_module.app) as client:
+             TestClient(app_module.app, raise_server_exceptions=False) as client:
             response = client.get(
                 "/api/amazon/dashboard",
                 params={
@@ -1290,13 +1309,9 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
                 },
             )
 
-        self.assertEqual(response.status_code, 200)
-        payload = response.json()
-        self.assertTrue(payload["rows"])
-        self.assertTrue(payload["data_quality"]["degraded"])
-        self.assertEqual(payload["data_quality"]["degraded_reason"], "mcp_rate_limited")
-        self.assertIn("OpenAPI 降级数据", payload["data_quality"]["notice"])
-        fallback.assert_awaited()
+        self.assertEqual(response.status_code, 429)
+        fallback.assert_not_awaited()
+        self.assertIn("已阻止降级展示", response.json()["detail"])
 
     def test_campaign_name_reads_nested_campaign_objects(self):
         self.assertEqual(
@@ -1880,7 +1895,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertAlmostEqual(totals[("德国", AMAZON_SERIES[0])], 115)
         self.assertTrue(quality["complete"])
 
-    def test_sales_campaign_money_falls_back_per_site_when_campaign_spend_is_unclassified(self):
+    def test_sales_campaign_money_fails_closed_when_campaign_spend_is_unclassified(self):
         async def strategy_payload(*args, **kwargs):
             return {
                 "data_quality": {
@@ -1894,19 +1909,12 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
                 ],
             }
 
-        async def exchange_rates(*args, **kwargs):
-            return {"USD": 1.0, "EUR": 1.1}
-
         with patch("app.amazon_strategy_board_payload", new=AsyncMock(side_effect=strategy_payload)):
-            with patch("app.amazon_usd_exchange_rates", new=AsyncMock(side_effect=exchange_rates)):
-                totals, quality = asyncio.run(amazon_sales_campaign_cost_by_series(
+            with self.assertRaisesRegex(RuntimeError, "已阻止产品表现金额替代"):
+                asyncio.run(amazon_sales_campaign_cost_by_series(
                     date(2026, 9, 1), date(2026, 9, 17), ["美国", "德国"],
                     {AMAZON_SERIES[0]}, {}, [], "USD", False,
                 ))
-        self.assertEqual(totals, {("美国", AMAZON_SERIES[0]): 100.0})
-        self.assertEqual(quality["campaign_money_authoritative_sites"], ["美国"])
-        self.assertEqual(quality["campaign_money_fallback_sites"], ["德国"])
-        self.assertEqual(quality["campaign_money_mode"], "product_performance_where_campaign_series_is_incomplete")
 
     def test_all_site_sales_money_uses_campaign_fx_source(self):
         rows = [{
@@ -2057,26 +2065,26 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertEqual(rows[0]["sessions"], 0)
         self.assertIsNone(rows[0]["fee_ratio"])
 
-    def test_product_performance_cache_is_not_polluted_by_currency_normalization(self):
-        cache_key = ("product-performance-v3", 101, "2026-09-01", "2026-09-07", (), "USD")
+    def test_product_performance_mcp_cache_is_not_polluted_by_currency_normalization(self):
         original_cache = dict(_amazon_cache)
         _amazon_cache.clear()
+        rows = [{"asin": "B0TEST", "currency_code": "CNY", "net_amount": 10}]
+
+        async def fetch():
+            with patch.dict(os.environ, {"LINGXING_MCP_KEY": "test-key"}), \
+                 patch("app.fetch_mcp_product_performance", new=AsyncMock(return_value=copy.deepcopy(rows))):
+                return await fetch_product_performance(
+                    101, date(2026, 9, 1), date(2026, 9, 7), "日", object(),
+                    asyncio.Semaphore(1), currency_code="USD",
+                )
+
         try:
-            body = {"data": [{"currencyCode": "CNY", "net_amount": 10}]}
-
-            async def fetch():
-                with patch("app.lingxing_post", new=AsyncMock(return_value=body)):
-                    return await fetch_product_performance(
-                        101, date(2026, 9, 1), date(2026, 9, 7), "日", object(),
-                        asyncio.Semaphore(1), currency_code="USD",
-                    )
-
             first = asyncio.run(fetch())
-            first[0]["currency_code"] = "POLLUTED"
-            first[0]["net_amount"] = 999999
-            cached_rows = _amazon_cache[cache_key][1]
-            self.assertEqual(cached_rows[0]["currencyCode"], "CNY")
-            self.assertEqual(cached_rows[0]["net_amount"], 10)
+            self.assertEqual(first[0]["currency_code"], "USD")
+            self.assertEqual(first[0]["net_amount"], 10)
+            second = asyncio.run(fetch())
+            self.assertEqual(second[0]["currency_code"], "USD")
+            self.assertEqual(second[0]["net_amount"], 10)
         finally:
             _amazon_cache.clear()
             _amazon_cache.update(original_cache)
@@ -2285,8 +2293,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
 
     def test_ads_charts_future_weeks_return_empty_without_upstream_request(self):
         env = {
-            "LINGXING_APP_ID": "test-id",
-            "LINGXING_APP_SECRET": "test-secret",
+            "LINGXING_MCP_KEY": "test-key",
             "LINGXING_SIDS_JSON": json.dumps({"US": {"sid": 101}}),
         }
         periodic_mock = AsyncMock()
@@ -2325,8 +2332,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
             }],
         }
         env = {
-            "LINGXING_APP_ID": "test-id",
-            "LINGXING_APP_SECRET": "test-secret",
+            "LINGXING_MCP_KEY": "test-key",
             "LINGXING_SIDS_JSON": json.dumps({
                 site_code: {"sid": 101} for site_code in AMAZON_SITE_CODES
             }),
@@ -2699,11 +2705,10 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
             asyncio.run(scenario())
         self.assertEqual(payload_mock.await_count, 1)
 
-    def test_ads_charts_refresh_failure_keeps_last_good_rollup(self):
+    def test_ads_charts_refresh_failure_surfaces_error_without_stale_data(self):
         periodic_mock = AsyncMock(side_effect=RuntimeError("认证请求过于频繁"))
         env = {
-            "LINGXING_APP_ID": "test-id",
-            "LINGXING_APP_SECRET": "test-secret",
+            "LINGXING_MCP_KEY": "test-key",
             "LINGXING_SIDS_JSON": json.dumps({
                 site_code: {"sid": 101} for site_code in AMAZON_SITE_CODES
             }),
@@ -2724,11 +2729,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
                  patch("app.amazon_data_source_mapping_snapshot", return_value=ASIN_MAPPING), \
                 patch("app.amazon_dashboard_periodic", new=periodic_mock):
                 await amazon_ads_charts(
-                    date(2026, 9, 7),
-                    date(2026, 9, 7),
-                    "全部站点",
-                    "TN10",
-                    False,
+                    date(2026, 9, 7), date(2026, 9, 7), "全部站点", "TN10", False,
                 )
                 job_key = next(iter(_amazon_ads_chart_jobs))
                 preparing_state = _amazon_ads_chart_jobs.pop(job_key)
@@ -2736,30 +2737,29 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
                 await asyncio.gather(preparing_state["task"], return_exceptions=True)
                 _amazon_cache[job_key[1:]] = (time.monotonic() - 999999, old_payload)
                 result = await amazon_ads_charts(
-                    date(2026, 9, 7),
-                    date(2026, 9, 7),
-                    "全部站点",
-                    "TN10",
-                    True,
+                    date(2026, 9, 7), date(2026, 9, 7), "全部站点", "TN10", True,
                 )
                 state = next(iter(_amazon_ads_chart_jobs.values()))
                 await state["task"]
-                fallback = await amazon_ads_charts(
-                    date(2026, 9, 7),
-                    date(2026, 9, 7),
-                    "全部站点",
-                    "TN10",
-                    False,
-                )
-            return result, fallback
+                with self.assertRaisesRegex(app_module.HTTPException, "领星产品表现数据获取失败"):
+                    await amazon_ads_charts(
+                        date(2026, 9, 7), date(2026, 9, 7), "全部站点", "TN10", False,
+                    )
+            return result, job_key
 
-        result, fallback = asyncio.run(scenario())
-        self.assertEqual(result["fetch_status"], "refreshing")
-        self.assertEqual(result["rows"][0]["net_sales"], 88)
-        self.assertIn("最近一次可用数据", result["data_quality"]["notice"])
-        self.assertEqual(fallback["fetch_status"], "degraded")
-        self.assertEqual(fallback["rows"][0]["net_sales"], 88)
-        self.assertIn("认证请求过于频繁", fallback["data_quality"]["notice"])
+        result, job_key = asyncio.run(scenario())
+        self.assertEqual(result["fetch_status"], "preparing")
+        self.assertEqual(len(result["rows"]), 1)
+        self.assertIsNone(result["rows"][0]["net_sales"])
+        self.assertIn("后台执行", result["data_quality"]["notice"])
+        with patch.dict(os.environ, env), \
+             patch("app.lingxing_store_rows", new=AsyncMock(return_value=[])), \
+             patch("app.amazon_data_source_mapping_snapshot", return_value=ASIN_MAPPING):
+            with self.assertRaisesRegex(app_module.HTTPException, "领星产品表现数据获取失败"):
+                asyncio.run(amazon_ads_charts(
+                    date(2026, 9, 7), date(2026, 9, 7), "全部站点", "TN10", False,
+                ))
+        self.assertNotIn(job_key[1:], _amazon_cache)
 
     def test_sales_money_reconciliation_fails_on_material_source_gap(self):
         rows = [{"site": "美国", "series": AMAZON_SERIES[0], "currency": "USD", "ad_cost": 387034.42}]
@@ -2819,8 +2819,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
             }
 
         env = {
-            "LINGXING_APP_ID": "test-id",
-            "LINGXING_APP_SECRET": "test-secret",
+            "LINGXING_MCP_KEY": "test-key",
             "LINGXING_SIDS_JSON": json.dumps({"US": {"sid": 101}}),
         }
         with patch.dict(os.environ, env), \
@@ -3109,39 +3108,24 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
             18.0,
         )
 
-    def test_product_performance_cache_hit_does_not_reference_rate_limit_state(self):
-        start = date(2026, 9, 1)
-        end = date(2026, 9, 7)
-        cache_key = (
-            "product-performance-v3", 101, start.isoformat(), end.isoformat(), ("B0TEST",), "USD"
-        )
-        cached_rows = [{"asin": "B0TEST", "volume": 1}]
-        _amazon_cache[cache_key] = (time.monotonic(), cached_rows)
+    def test_product_performance_requires_mcp_configuration_and_has_no_openapi_path(self):
+        fallback = AsyncMock(return_value={"data": {"list": [{"asin": "B0TEST"}]}})
         quality = {}
 
-        async def call_cached_product_performance():
-            async with httpx.AsyncClient() as client:
-                return await fetch_product_performance(
-                    101,
-                    start,
-                    end,
-                    "周",
-                    client,
-                    asyncio.Semaphore(1),
-                    ["B0TEST"],
-                    "USD",
-                    quality,
-                )
+        async def call_without_mcp():
+            return await fetch_product_performance(
+                101, date(2026, 9, 1), date(2026, 9, 7), "周", object(),
+                asyncio.Semaphore(1), ["B0TEST"], "USD", quality,
+            )
 
-        try:
-            with patch("app.lingxing_mcp_key", return_value=""):
-                rows = asyncio.run(call_cached_product_performance())
-        finally:
-            _amazon_cache.pop(cache_key, None)
-
-        self.assertEqual(rows, cached_rows)
-        self.assertEqual(quality["raw_rows"], 1)
-        self.assertEqual(quality["errors"], [])
+        with patch.dict(os.environ, {}, clear=True), \
+             patch("app.lingxing_post", new=fallback):
+            with self.assertRaisesRegex(RuntimeError, "领星 MCP 尚未配置"):
+                asyncio.run(call_without_mcp())
+        fallback.assert_not_awaited()
+        result = _performance_data_quality(quality)
+        self.assertEqual(result["source"], "mcp")
+        self.assertFalse(result["complete"])
 
     def test_metric_source_mapping_uses_product_performance_for_all_upstream_fields(self):
         self.assertIn("cvr", AMAZON_METRIC_SOURCES["performance"])
@@ -3359,8 +3343,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         }
 
         env = {
-            "LINGXING_APP_ID": "test-id",
-            "LINGXING_APP_SECRET": "test-secret",
+            "LINGXING_MCP_KEY": "test-key",
             "LINGXING_SIDS_JSON": json.dumps({"US": {"sid": 101}}),
         }
         periodic_mock = AsyncMock(return_value=periodic)

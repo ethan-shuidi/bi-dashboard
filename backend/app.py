@@ -295,6 +295,10 @@ _lingxing_mcp_catalog_version = ""
 _lingxing_mcp_key_states: dict[str, dict[str, Any]] = {}
 _lingxing_mcp_key_locks: dict[str, PriorityAsyncLock] = {}
 _lingxing_mcp_key_selection_lock = asyncio.Lock()
+_lingxing_store_source: ContextVar[str | None] = ContextVar(
+    "lingxing_store_source",
+    default=None,
+)
 _amazon_ads_chart_jobs: dict[tuple[Any, ...], dict[str, Any]] = {}
 _amazon_ads_chart_job_gate = asyncio.Semaphore(1)
 _amazon_inflight_payloads: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
@@ -661,6 +665,7 @@ AMAZON_SALES_COMPARISON_LOWER_IS_BETTER = frozenset(
 AMAZON_SALES_TARGET_FIELDS = tuple(metric["key"] for metric in AMAZON_SALES_METRICS if metric.get("target_input"))
 AMAZON_SITE_ORDER = ("美国", "日本", "德国", "英国", "法国", "加拿大", "澳洲", "西班牙", "意大利", "荷兰", "比利时", "墨西哥", "爱尔兰", "波兰", "瑞典")
 AMAZON_SITE_CODES = {"美国": "US", "日本": "JP", "德国": "DE", "英国": "UK", "法国": "FR", "加拿大": "CA", "澳洲": "AU", "西班牙": "ES", "意大利": "IT", "荷兰": "NL", "比利时": "BE", "墨西哥": "MX", "爱尔兰": "IE", "波兰": "PL", "瑞典": "SE"}
+AMAZON_SITE_NAMES_BY_CODE = {code: name for name, code in AMAZON_SITE_CODES.items()}
 AMAZON_SITE_TIMEZONES = {
     "美国": "America/Los_Angeles",
     "日本": "Asia/Tokyo",
@@ -1747,15 +1752,19 @@ async def amazon_sales_campaign_cost_by_series(
         for key, value in unassigned_spend.items()
         if float(value or 0) > 0.01
     }
-    authoritative_sites = [site for site in selected_sites if site not in unassigned_sites]
-    fallback_sites = [site for site in selected_sites if site in unassigned_sites]
-    quality["campaign_money_authoritative_sites"] = authoritative_sites
-    quality["campaign_money_fallback_sites"] = fallback_sites
-    quality["campaign_money_mode"] = (
-        "campaign_report"
-        if not fallback_sites
-        else "product_performance_where_campaign_series_is_incomplete"
-    )
+    if unassigned_sites:
+        detail = ", ".join(
+            f"{key}={float(value):.2f}"
+            for key, value in sorted(unassigned_spend.items())
+            if str(key).split("|", 1)[0] in unassigned_sites
+        )
+        raise RuntimeError(
+            "广告活动花费未完成系列归类，已阻止产品表现金额替代："
+            f"{', '.join(sorted(unassigned_sites))}；未归类花费：{detail}。"
+            "请先在广告策略看板补齐系列归类。"
+        )
+    quality["campaign_money_authoritative_sites"] = list(selected_sites)
+    quality["campaign_money_mode"] = "campaign_report"
 
     native_totals: dict[tuple[str, str, str], float] = {}
     for group in payload.get("strategies", []):
@@ -1763,12 +1772,12 @@ async def amazon_sales_campaign_cost_by_series(
         series = str(group.get("series") or "")
         currency = str(group.get("currency") or "USD")
         value = group.get("metrics", {}).get("ad_cost")
-        if site in authoritative_sites and series and series in selected_series and value is not None:
+        if series and series in selected_series and value is not None:
             native_totals[(site, series, currency)] = native_totals.get((site, series, currency), 0.0) + float(value)
     # Keep an explicit zero for every authoritative site/series pair. Without
     # it, reconciliation could silently skip a series whose campaign inventory
     # was empty while product performance reported spend.
-    for site in authoritative_sites:
+    for site in selected_sites:
         for series in selected_series:
             if not any(key[0] == site and key[1] == series for key in native_totals):
                 native_totals[(site, series, AMAZON_CURRENCY_CODES.get(site, "USD"))] = 0.0
@@ -1860,10 +1869,8 @@ def amazon_sales_validate_money_reconciliation(
             product_costs[key] = product_costs.get(key, 0.0) + float(value)
 
     checks: list[dict[str, Any]] = []
-    # Only campaign-authoritative site/series pairs are checked. Sites with
-    # unclassified campaign spend remain on product-performance money because
-    # forcing those campaigns into a series would create a worse attribution
-    # error; that fallback is exposed through data_quality instead.
+    # All selected sites are campaign-authoritative. Unclassified campaign
+    # spend has already failed closed before reconciliation is reached.
     campaign_model_costs: dict[tuple[str, str], float] = {}
     for (site_name, series), value in campaign_costs.items():
         model_key = (site_name, amazon_sales_series_model(series))
@@ -2062,8 +2069,8 @@ async def amazon_sales_actual_rows(
     no_data = {"source": "not_requested", "complete": True, "errors": []}
     if actual_end is None or actual_end < period_start:
         return [], no_data
-    if not os.environ.get("LINGXING_APP_ID") or not os.environ.get("LINGXING_APP_SECRET"):
-        raise HTTPException(status_code=503, detail="领星 API 尚未配置")
+    if not lingxing_mcp_keys():
+        raise HTTPException(status_code=503, detail="领星 MCP 尚未配置")
     try:
         sid_map = json.loads(os.environ.get("LINGXING_SIDS_JSON", "{}"))
     except json.JSONDecodeError as exc:
@@ -2312,18 +2319,113 @@ async def lingxing_store_rows() -> list[dict[str, Any]]:
     cache_key = ("lingxing-stores",)
     cached = _amazon_cache.get(cache_key)
     if cached and time.monotonic() - cached[0] < LINGXING_STORE_CACHE_TTL_SECONDS:
+        _lingxing_store_source.set(str(cached[2] or "openapi"))
         return list(cached[1])
     async with _lingxing_store_lock:
         cached = _amazon_cache.get(cache_key)
         if cached and time.monotonic() - cached[0] < LINGXING_STORE_CACHE_TTL_SECONDS:
+            _lingxing_store_source.set(str(cached[2] or "openapi"))
             return list(cached[1])
+        try:
+            body = await _lingxing_openapi_store_rows()
+            rows = lingxing_rows(body)
+            _lingxing_store_source.set("openapi")
+            _amazon_cache[cache_key] = (time.monotonic(), rows, "openapi")
+            return rows
+        except (RuntimeError, httpx.HTTPError) as exc:
+            # The store catalogue is metadata, not business metrics. If the
+            # OpenAPI app credential is rejected, the independently configured
+            # LingXing MCP shop catalogue can provide the same sid/profile
+            # mapping without downgrading product or campaign metrics.
+            openapi_error = exc
+            if not _is_lingxing_store_catalog_fallback_error(exc) or not lingxing_mcp_keys():
+                if isinstance(openapi_error, RuntimeError):
+                    raise openapi_error
+                raise RuntimeError(f"LingXing API failed: {openapi_error}") from openapi_error
+            try:
+                async with httpx.AsyncClient(timeout=45) as client:
+                    rows = _normalize_lingxing_mcp_store_rows(
+                        await lingxing_mcp_shop_rows(client)
+                    )
+            except (RuntimeError, httpx.HTTPError) as mcp_exc:
+                raise RuntimeError(
+                    "LingXing store catalogue failed: "
+                    f"OpenAPI {_lingxing_error_summary(openapi_error)}; "
+                    f"MCP {_lingxing_error_summary(mcp_exc)}"
+                ) from mcp_exc
+            _lingxing_store_source.set("mcp_fallback")
+            _amazon_cache[cache_key] = (time.monotonic(), rows, "mcp_fallback")
+            return rows
+
+
+def _lingxing_error_summary(error: BaseException) -> str:
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    if isinstance(error, httpx.TransportError):
+        return type(error).__name__
+    return str(error)[:300]
+
+
+def _lingxing_store_source_message() -> dict[str, Any] | None:
+    source = _lingxing_store_source.get()
+    if source != "mcp_fallback":
+        return None
+    return {
+        "store_catalog_source": "mcp_fallback",
+        "store_catalog_notice": (
+            "领星 OpenAPI 店铺认证失败，已改用 MCP 店铺清单；业务数据口径不变，请尽快更新 OpenAPI 授权。"
+        ),
+    }
+
+
+def _is_lingxing_store_catalog_fallback_error(error: BaseException) -> bool:
+    message = str(error).lower()
+    return (
+        "app authentication failed" in message
+        or "authentication failed" in message
+        or "access token not match" in message
+        or "access_token not match" in message
+        or "token已失效" in message
+        or "token无效" in message
+        or "token不匹配" in message
+        or isinstance(error, httpx.TransportError)
+    )
+
+
+def _normalize_lingxing_mcp_store_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for row in rows:
+        sid = row.get("sid")
+        if sid in (None, ""):
+            continue
+        country_code = str(_mcp_scalar(row, ("country", "site", "marketplace")) or "").strip().upper()
+        country = AMAZON_SITE_NAMES_BY_CODE.get(country_code, str(row.get("country") or country_code or "未知站点"))
+        status_value = _mcp_scalar(row, ("real_status", "status", "realStatus"))
+        try:
+            status = int(status_value) if status_value is not None else 0
+        except (TypeError, ValueError):
+            status = 0
+        normalized.append({
+            "sid": sid,
+            "name": str(_mcp_scalar(row, ("alias", "shop_name", "store_name", "name")) or "未命名店铺"),
+            "account_name": str(_mcp_scalar(row, ("alias", "shop_name", "store_name", "name")) or "未命名店铺"),
+            "country": country,
+            "status": status,
+            "seller_id": str(_mcp_scalar(row, ("seller_string_id", "seller_id")) or ""),
+            "profile_id": str(_mcp_scalar(row, ("profile_id", "profileId")) or ""),
+            "region": str(_mcp_scalar(row, ("region", "region_name")) or ""),
+            "has_ads_setting": 1 if _mcp_scalar(row, ("profile_id", "profileId")) else 0,
+            "_store_source": "mcp",
+        })
+    return normalized
+
+
+async def _lingxing_openapi_store_rows() -> dict[str, Any]:
         last_error: RuntimeError | None = None
         for attempt in range(5):
             try:
                 body = await lingxing_get("/erp/sc/data/seller/lists")
-                rows = lingxing_rows(body)
-                _amazon_cache[cache_key] = (time.monotonic(), rows)
-                return rows
+                return body
             except RuntimeError as exc:
                 last_error = exc
                 message = str(exc).lower()
@@ -2333,7 +2435,7 @@ async def lingxing_store_rows() -> list[dict[str, Any]]:
                     await asyncio.sleep(2 ** attempt)
         if last_error:
             raise last_error
-        return []
+        return {}
 
 
 def amazon_sid_accounts(
@@ -3358,12 +3460,18 @@ def verify_mysql():
 def status():
     configured = bool(os.environ.get("SHOPIFY_STORES_JSON") or os.environ.get("SHOPIFY_STORE"))
     database_configured = bool(os.environ.get("DATABASE_URL", "").strip())
-    amazon_configured = bool(os.environ.get("LINGXING_APP_ID") and os.environ.get("LINGXING_APP_SECRET"))
+    amazon_mcp_configured = bool(lingxing_mcp_keys())
+    amazon_openapi_configured = bool(
+        os.environ.get("LINGXING_APP_ID", "").strip()
+        and os.environ.get("LINGXING_APP_SECRET", "").strip()
+    )
     return {
         "configured": configured and database_configured,
         "shopify_configured": configured,
         "database_configured": database_configured,
-        "amazon_configured": amazon_configured,
+        "amazon_configured": amazon_mcp_configured or amazon_openapi_configured,
+        "amazon_mcp_configured": amazon_mcp_configured,
+        "amazon_openapi_configured": amazon_openapi_configured,
         "sync_mode": "on_demand",
     }
 
@@ -3411,152 +3519,45 @@ async def fetch_product_performance(
     currency_code: str | None = None,
     quality: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Read LingXing's product-performance endpoint for operating metrics."""
+    """Read the complete LingXing MCP product-performance inventory.
+
+    Business dashboards require the same SP/SB/SBV/SD-capable MCP contract.
+    Rate limits, pagination failures, schema errors, and transport errors fail
+    closed; the older OpenAPI response had different fields and must never be
+    shown as an equivalent substitute.
+    """
     # An explicitly empty list means the selected products have no ASINs
     # mapped for this site; avoid issuing an unfiltered request in that case.
     if asin_list == []:
-        return []
-    if lingxing_mcp_keys():
-        try:
-            rows = await fetch_mcp_product_performance(sid, start_date, end_date, client, asin_list, currency_code)
-            # LingXing defaults its product-performance currency to CNY. The
-            # explicit request above makes money follow currency_code; preserve
-            # that contract even when a row omits or mislabels the currency.
-            if currency_code:
-                for row in rows:
-                    row["currency_code"] = currency_code
-                    row.pop("currencyCode", None)
-            if quality is not None:
-                _record_performance_quality(quality, "mcp", True, None, rows)
-            return rows
-        except (RuntimeError, httpx.HTTPError) as exc:
-            # Product metrics feed the product summary and sales actuals. Only
-            # an explicit MCP rate limit may fall back to OpenAPI, and that
-            # response must be labeled degraded. All other failures remain
-            # fail-closed so a contract error can never masquerade as complete
-            # MCP data.
-            rate_limited = _is_lingxing_mcp_rate_limit_error(exc)
-            if quality is not None:
-                _record_performance_quality(quality, "mcp", False, str(exc))
-                if rate_limited:
-                    quality["degraded"] = True
-                    quality["degraded_reason"] = "mcp_rate_limited"
-            if not rate_limited:
-                raise
-    # LingXing limits this endpoint to a maximum 92-day date range.  The
-    # dashboard allows a wider range for quick presets such as "去年", so split
-    # longer requests into bounded chunks and merge the returned rows.  Chunk
-    # responses are kept in the
-    # normal cache, which also prevents repeated filter changes from issuing
-    # the same upstream request again.
-    rows: list[dict[str, Any]] = []
-    cursor = start_date
-    while cursor <= end_date:
-        chunk_end = min(cursor + timedelta(days=91), end_date)
-        cache_key = ("product-performance-v3", sid, cursor.isoformat(), chunk_end.isoformat(), tuple(asin_list or ()), currency_code or "")
-        rate_limited = False
-        cached = _amazon_cache.get(cache_key)
-        if cached and time.monotonic() - cached[0] < AMAZON_CACHE_TTL_SECONDS:
-            # Currency normalization below mutates each returned row. Keep the
-            # cached upstream payload immutable across viewers and currencies.
-            chunk_rows = copy.deepcopy(cached[1])
-        else:
-            payload = {
-                "offset": 0,
-                "length": 10000,
-                "sort_field": "volume",
-                "sort_type": "desc",
-                # LingXing documents a scalar string for a single-shop query;
-                # arrays are reserved for multi-shop aggregation.
-                "sid": str(sid),
-                "start_date": cursor.isoformat(),
-                "end_date": chunk_end.isoformat(),
-                "summary_field": "asin",
-                "is_recently_enum": False,
-                "purchase_status": 0,
-                # Without this flag LingXing may return generic totals while
-                # leaving the SP/SB/SBV/SD dimensions as zero placeholders.
-                # The LingXing product-performance API treats this as a
-                # boolean flag.  Sending JSON true enables the typed SP/SB/
-                # SBV/SD fields, while numeric 1 can leave them as zeros.
-                "query_order_profit": True,
-            }
-            if currency_code:
-                payload["currency_code"] = currency_code
-            # The endpoint supports native ASIN filtering through
-            # search_field/search_value (up to 50 ASINs per request).
-            if asin_list is not None:
-                payload["search_field"] = "asin"
-                payload["search_value"] = asin_list
-            # LingXing may briefly reject consecutive requests for the same
-            # account even when each request is within the documented range.
-            # Retry only that specific upstream response with bounded backoff;
-            # all other errors still fail fast and remain visible to the UI.
-            for attempt in range(6):
-                try:
-                    # The documented token bucket for this endpoint is 1.
-                    # Serialize product-performance calls across periods so a
-                    # week/month query cannot self-rate-limit its own requests.
-                    global _lingxing_performance_last_call
-                    async with _lingxing_performance_lock.scoped(
-                        priority=_lingxing_upstream_priority()
-                    ):
-                        # LingXing documents a one-request token bucket for
-                        # this endpoint when querying a single shop. Keep a
-                        # small spacing between period requests so later
-                        # periods are not silently rate-limited.
-                        wait_for = 1.05 - (time.monotonic() - _lingxing_performance_last_call)
-                        if wait_for > 0:
-                            await asyncio.sleep(wait_for)
-                        async with semaphore:
-                            body = await lingxing_post("/bd/productPerformance/openApi/asinList", payload, client=client)
-                        _lingxing_performance_last_call = time.monotonic()
-                    break
-                except RuntimeError as exc:
-                    error_text = str(exc).lower()
-                    if "too frequent" in error_text or "request later" in error_text:
-                        if attempt == 5:
-                            rate_limited = True
-                            break
-                        await asyncio.sleep(2 * (attempt + 1))
-                        continue
-                    if "频繁" not in str(exc):
-                        raise
-                    if attempt == 4:
-                        rate_limited = True
-                        break
-                    await asyncio.sleep(2 * (attempt + 1))
-            if rate_limited:
-                # A rate-limited later chunk must not discard the data already
-                # fetched for earlier chunks or turn the whole dashboard into
-                # HTTP 500.  Return the successful prefix; the normal cache
-                # keeps it available while a subsequent request retries the
-                # missing chunk after LingXing's cooldown.
-                break
-            data = body.get("data") or {}
-            if isinstance(data, list):
-                chunk_rows = data
-            elif isinstance(data, dict):
-                chunk_rows = data.get("list") or data.get("rows") or data.get("records") or data.get("items")
-                if not isinstance(chunk_rows, list) and isinstance(data.get("data"), dict):
-                    nested = data["data"]
-                    chunk_rows = nested.get("list") or nested.get("rows") or nested.get("records") or nested.get("items")
-            else:
-                chunk_rows = []
-            chunk_rows = chunk_rows if isinstance(chunk_rows, list) else []
-            _amazon_cache[cache_key] = (time.monotonic(), copy.deepcopy(chunk_rows))
         if quality is not None:
-            _record_performance_quality(
-                quality,
-                "openapi_fallback",
-                False,
-                "product OpenAPI rate limited" if rate_limited else None,
-                chunk_rows,
-            )
-        rows.extend(chunk_rows)
-        cursor = chunk_end + timedelta(days=1)
-    return rows
+            _record_performance_quality(quality, "mcp", True, None, [])
+        return []
 
+    if not lingxing_mcp_keys():
+        message = "领星 MCP 尚未配置，产品表现数据不能降级展示"
+        if quality is not None:
+            _record_performance_quality(quality, "mcp", False, message)
+        raise RuntimeError(message)
+
+    try:
+        rows = await fetch_mcp_product_performance(sid, start_date, end_date, client, asin_list, currency_code)
+    except (RuntimeError, httpx.HTTPError) as exc:
+        summary = _lingxing_mcp_error_summary(exc) if isinstance(exc, httpx.HTTPError) else str(exc)
+        message = f"领星 MCP 产品表现数据不完整，已阻止降级展示：{summary}"
+        if quality is not None:
+            _record_performance_quality(quality, "mcp", False, message)
+        raise RuntimeError(message) from exc
+
+    # LingXing defaults product-performance money to CNY. The explicit request
+    # above makes money follow currency_code; preserve that contract even when
+    # a row omits or mislabels the currency.
+    if currency_code:
+        for row in rows:
+            row["currency_code"] = currency_code
+            row.pop("currencyCode", None)
+    if quality is not None:
+        _record_performance_quality(quality, "mcp", True, None, rows)
+    return rows
 
 def _record_performance_quality(
     quality: dict[str, Any],
@@ -3605,16 +3606,13 @@ def _performance_data_quality(quality: dict[str, Any]) -> dict[str, Any]:
     typed_present = raw_rows > 0 and raw_rows == typed_rows
     mcp_ok = bool(quality.get("mcp_ok", False))
     source = "openapi_fallback" if "openapi_fallback" in sources else ("mcp" if sources else "unknown")
-    degraded = bool(quality.get("degraded")) or (source == "openapi_fallback" and not mcp_ok)
+    degraded = bool(quality.get("degraded")) or source == "openapi_fallback"
     degraded_reason = str(quality.get("degraded_reason") or ("openapi_fallback" if degraded else "")) or None
     if raw_rows > 0 and not typed_present:
         errors.append("产品表现缺少完整 SP/SB/SBV/SD 分类字段")
     notice = None
     if degraded:
-        if degraded_reason == "mcp_rate_limited":
-            notice = "领星产品表现接口限流，当前展示 OpenAPI 降级数据；部分指标口径可能不同，SP/SB/SBV/SD 明细可能缺失。"
-        else:
-            notice = "当前展示 OpenAPI 降级数据；部分指标口径可能不同，SP/SB/SBV/SD 明细可能缺失。"
+        notice = "产品表现存在非完整 MCP 口径数据，本结果不应被展示；请重新抓取完整 MCP 数据。"
     return {
         "source": source,
         "mcp_ok": mcp_ok,
@@ -4082,7 +4080,7 @@ async def _amazon_dashboard_periodic_fetch(
                                 tagged["_source"] = "performance"
                                 performance_rows.append(tagged)
                 except RuntimeError as exc:
-                    _record_performance_quality(performance_quality, "openapi_fallback", False, str(exc))
+                    _record_performance_quality(performance_quality, "mcp", False, str(exc))
                     if "ip not permit" in str(exc).lower() or "白名单" in str(exc):
                         performance_rows = []
                     else:
@@ -4261,6 +4259,7 @@ async def _amazon_dashboard_periodic_fetch(
         else requested_currency if requested_currency != "original" else AMAZON_CURRENCY_CODES.get(selected_sites[0], "USD")
     )
     data_quality = _performance_data_quality(performance_quality)
+    data_quality.update(_lingxing_store_source_message() or {})
     response = {
         "period": {"comparison": comparison, "start": start_date.isoformat(), "end": end_date.isoformat()},
         "currency": output_currency,
@@ -4375,6 +4374,7 @@ def lingxing_mcp_keys() -> list[str]:
         lingxing_mcp_key(),
         os.environ.get("LINGXING_API_KEY2", "").strip(),
         os.environ.get("LINGXING_API_KEY3", "").strip(),
+        os.environ.get("LINGXING_API_KEY4", "").strip(),
     ]
     return list(dict.fromkeys(value for value in values if value))
 
@@ -5095,7 +5095,7 @@ def _strategy_campaign_data_quality(
         quality.get("source") == "mcp" for quality in qualities
     )
     return {
-        "source": "mcp" if qualities and all(quality.get("source") == "mcp" for quality in qualities) else "openapi_fallback",
+        "source": "mcp" if qualities and all(quality.get("source") == "mcp" for quality in qualities) else "mixed_or_unknown",
         "mcp_ok": bool(qualities) and all(bool(quality.get("mcp_ok")) for quality in qualities),
         "campaign_pages": sum(int(quality.get("campaign_pages") or 0) for quality in qualities),
         "campaign_rows": sum(int(quality.get("campaign_rows") or 0) for quality in qualities),
@@ -5169,71 +5169,23 @@ async def _amazon_strategy_board_payload_fetch(
                 mcp_rate_limited = any(
                     _is_lingxing_mcp_rate_limit_message(error) for error in errors
                 )
-                fallback_rows: list[dict[str, Any]] = []
-                metadata_rows: list[dict[str, Any]] = []
-                fallback_used = False
                 if mcp_result is not None and mcp_result.complete:
                     account_rows = list(mcp_result.rows)
-                elif mcp_rate_limited:
-                    # Rate limiting is the only condition where a partial
-                    # inventory may be shown. The OpenAPI source is useful for
-                    # keeping SP campaigns readable, but it can never restore a
-                    # complete SB/SBV/SD inventory and must stay explicitly
-                    # degraded and uncached.
-                    try:
-                        fallback_rows = await fetch_ad_reports_range(
-                            int(account["sid"]), start_date, end_date, client, semaphore
-                        )
-                        metadata_rows = await fetch_ad_reports_range(
-                            int(account["sid"]), start_date, end_date, client, semaphore,
-                            show_detail=0,
-                        )
-                        fallback_used = True
-                    except (RuntimeError, httpx.HTTPError) as exc:
-                        errors.append(str(exc))
-                    metadata_by_id: dict[str, dict[str, Any]] = {}
-                    for metadata in metadata_rows:
-                        metadata_id = ad_report_campaign_id(metadata)
-                        if metadata_id and (strategy_campaign_name(metadata) or ad_report_type(metadata)):
-                            metadata_by_id.setdefault(metadata_id, metadata)
-
-                    combined_by_campaign: dict[str, dict[str, Any]] = {}
-                    source_rows = list(mcp_result.rows if mcp_result else []) + fallback_rows
-                    for row in source_rows:
-                        campaign_key = ad_report_campaign_id(row) or strategy_campaign_name(row)
-                        if not campaign_key:
-                            continue
-                        metadata = metadata_by_id.get(ad_report_campaign_id(row))
-                        merged = dict(metadata or {})
-                        merged.update({
-                            key: value for key, value in row.items()
-                            if value not in (None, "", [], {})
-                        })
-                        previous = combined_by_campaign.get(campaign_key)
-                        if previous is not None:
-                            previous_currency = ad_report_currency(previous, native_currency)
-                            row_currency = ad_report_currency(row, native_currency)
-                            if previous_currency != row_currency:
-                                raise RuntimeError(
-                                    f"广告活动同一分组返回混合币种，拒绝相加：{site_name} "
-                                    f"{strategy_campaign_name(row) or campaign_key} "
-                                    f"{previous_currency} / {row_currency}"
-                                )
-                        if previous is None or (mcp_result and row in mcp_result.rows):
-                            combined_by_campaign[campaign_key] = merged
-                    account_rows = list(combined_by_campaign.values())
                 else:
+                    # A complete MCP traversal is the only acceptable campaign
+                    # inventory. OpenAPI cannot replace missing SB/SBV/SD rows,
+                    # and mixed MCP/OpenAPI data would understate the board.
                     account_rows = []
+
                 for row in account_rows:
                     row["_store_sid"] = str(row.get("_store_sid") or account_sid)
                     row["_store_name"] = str(ad_report_store_name(row) or account.get("name") or account.get("account_name") or "未命名店铺")
                     row["_site_name"] = site_name
                     row["_ad_type"] = ad_report_type(row)
                 rows.extend(account_rows)
-                used_fallback = mcp_result is None or not mcp_result.complete
                 account_quality.append({
                     "sid": account_sid,
-                    "source": "openapi_fallback" if used_fallback else "mcp",
+                    "source": "mcp",
                     "mcp_ok": bool(mcp_result and mcp_result.complete),
                     "campaign_pages": mcp_result.pages if mcp_result else 0,
                     "campaign_rows": len(account_rows),
@@ -5241,7 +5193,7 @@ async def _amazon_strategy_board_payload_fetch(
                     "profile_found": bool(mcp_result and mcp_result.profile_found),
                     "complete": bool(mcp_result and mcp_result.complete),
                     "rate_limited": mcp_rate_limited,
-                    "fallback_used": fallback_used,
+                    "fallback_used": False,
                     "errors": errors,
                 })
             store_lookup = {str(item.get("sid")): item for item in (store_rows or []) if item.get("sid") is not None}
@@ -5258,27 +5210,12 @@ async def _amazon_strategy_board_payload_fetch(
         fetched = await asyncio.gather(*(fetch_site(site_name) for site_name in selected_sites))
 
     data_quality = _strategy_campaign_data_quality(fetched)
-    rate_limited_accounts = sum(bool(quality.get("rate_limited")) for _, _, _, qualities in fetched for quality in qualities)
-    fallback_accounts = sum(bool(quality.get("fallback_used")) for _, _, _, qualities in fetched for quality in qualities)
-    degraded = fallback_accounts > 0 or rate_limited_accounts > 0
-    if degraded:
-        data_quality.update({
-            "degraded": True,
-            "degraded_reason": "mcp_rate_limited",
-            "partial": True,
-            "notice": "领星广告接口限流，当前仅展示 OpenAPI 降级数据；SB/SBV/SD 广告活动可能缺失，汇总不可作为完整口径。",
-        })
     if not data_quality.get("campaign_inventory_complete"):
-        if data_quality.get("degraded"):
-            # Do not cache a partial inventory. The next request should retry
-            # the authoritative MCP source after its cooldown.
-            pass
-        else:
-            detail = "; ".join(str(error) for error in data_quality.get("errors", []))
-            raise RuntimeError(
-                "领星 MCP 广告活动清单不完整，已阻止不可信降级数据展示"
-                + (f"：{detail[:500]}" if detail else "")
-            )
+        detail = "; ".join(str(error) for error in data_quality.get("errors", []))
+        raise RuntimeError(
+            "领星 MCP 广告活动清单不完整，已阻止降级展示；完整 SP/SB/SBV/SD 口径不可用"
+            + (f"：{detail[:500]}" if detail else "")
+        )
 
     assignments: dict[tuple[str, str, str], dict[str, str]] = {}
     assignment_metadata: dict[tuple[str, str, str], dict[str, str | None]] = {}
@@ -5379,9 +5316,12 @@ async def _amazon_strategy_board_payload_fetch(
         default={"updated_at": None, "updated_by": None},
     )
     response = {"period": {"start": start_date.isoformat(), "end": end_date.isoformat()}, "strategies": output, "strategy_options": list(AMAZON_STRATEGY_OPTIONS), "series_options": list(AMAZON_SERIES), "product_options": list(AMAZON_PRODUCTS), "selected_sites": selected_sites, "data_quality": data_quality, "edit_versions": {"campaigns": campaign_version, "notes": note_version}}
-    # A degraded OpenAPI response must not occupy the normal 10-minute slot.
-    # Leaving it uncached makes the next request retry the authoritative MCP
-    # inventory immediately after a catalog or upstream metadata failure.
+    store_catalog_quality = _lingxing_store_source_message()
+    if store_catalog_quality:
+        data_quality.update(store_catalog_quality)
+        # A degraded OpenAPI response must not occupy the normal 10-minute slot.
+        # Leaving it uncached makes the next request retry the authoritative MCP
+        # inventory immediately after a catalog or upstream metadata failure.
     if data_quality.get("cacheable"):
         _amazon_cache[cache_key] = (time.monotonic(), response)
     return response
@@ -5451,8 +5391,8 @@ async def amazon_strategy_board(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if any(value not in AMAZON_SERIES for value in series):
         raise HTTPException(status_code=422, detail="广告策略看板系列参数无效")
-    if not os.environ.get("LINGXING_APP_ID") or not os.environ.get("LINGXING_APP_SECRET"):
-        raise HTTPException(status_code=503, detail="领星 API 尚未配置")
+    if not lingxing_mcp_keys():
+        raise HTTPException(status_code=503, detail="领星 MCP 尚未配置")
     try:
         sid_map = json.loads(os.environ.get("LINGXING_SIDS_JSON", "{}"))
         store_rows = await lingxing_store_rows()
@@ -6769,6 +6709,7 @@ def amazon_ads_charts_payload(
     sessions_present = any(row.get("sessions") is not None for row in rows)
     page_views_present = any(row.get("page_views") is not None for row in rows)
     data_quality = dict(periodic.get("data_quality") or {})
+    data_quality.update(_lingxing_store_source_message() or {})
     if notice:
         data_quality["notice"] = notice
     return {
@@ -6791,23 +6732,20 @@ def amazon_ads_charts_payload(
     }
 
 
-def _amazon_ads_chart_refresh_invalidate(cache_key: tuple[Any, ...]) -> dict[str, Any] | None:
-    """Drop raw ads-chart upstream entries while retaining its last good rollup."""
+def _amazon_ads_chart_refresh_invalidate(cache_key: tuple[Any, ...]) -> None:
+    """Drop raw ads-chart entries and its rollup before an explicit refresh.
+
+    A failed refresh must fail closed. Keeping a stale rollup here would let the
+    next poll present outdated business metrics as the selected range.
+    """
 
     namespace = _amazon_cache_scope.get()
-    stale = _amazon_cache.get_stale(cache_key)
-    stale_payload = copy.deepcopy(stale[1]) if stale else None
-    stale_timestamp = stale[0] if stale else 0.0
     for stored_key in list(_amazon_cache.keys()):
         if stored_key[0] != namespace:
             continue
         raw_key = stored_key[1]
         if raw_key[0] == "product-performance-v3" or raw_key == cache_key:
             del _amazon_cache[stored_key]
-    if stale_payload is not None:
-        # Keep the old timestamp so a failed refresh cannot masquerade as fresh.
-        _amazon_cache[cache_key] = (stale_timestamp, stale_payload)
-    return stale_payload
 
 
 async def _amazon_ads_chart_job(
@@ -6878,8 +6816,8 @@ async def amazon_ads_charts(
         selected_sites = amazon_sales_selected_sites(site)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not os.environ.get("LINGXING_APP_ID") or not os.environ.get("LINGXING_APP_SECRET"):
-        raise HTTPException(status_code=503, detail="领星 API 尚未配置")
+    if not lingxing_mcp_keys():
+        raise HTTPException(status_code=503, detail="领星 MCP 尚未配置")
 
     products, selected_series = amazon_sales_scope(model)
     if not products or not selected_series:
@@ -6986,9 +6924,10 @@ async def amazon_ads_charts(
         return amazon_ads_charts_payload(
             start, end, site, selected_sites, model, copy.deepcopy(cached[1])
         )
-    stale_payload = copy.deepcopy(cached[1]) if cached else None
+    stale_payload = copy.deepcopy(cached[1]) if cached and not refresh else None
     if refresh:
-        stale_payload = _amazon_ads_chart_refresh_invalidate(cache_key)
+        _amazon_ads_chart_refresh_invalidate(cache_key)
+        stale_payload = None
 
     state = _amazon_ads_chart_jobs.get(job_key)
     now = time.monotonic()
@@ -7004,7 +6943,7 @@ async def amazon_ads_charts(
                 stale_payload or {"rows": []},
                 fetch_status="refreshing" if stale_payload else "preparing",
                 notice=(
-                    "正在后台刷新领星产品表现数据，当前展示最近一次可用数据。"
+                    "正在后台刷新领星产品表现数据，请等待抓取完成后查看。"
                     if stale_payload
                     else "正在后台抓取领星产品表现数据，完成后会自动展示。"
                 ),
@@ -7012,20 +6951,6 @@ async def amazon_ads_charts(
         finished_at = float(state.get("finished_at") or 0.0)
         if not refresh and finished_at and now - finished_at <= AMAZON_ADS_CHART_JOB_RESULT_TTL_SECONDS:
             if state.get("error"):
-                if stale_payload is not None:
-                    return amazon_ads_charts_payload(
-                        start,
-                        end,
-                        site,
-                        selected_sites,
-                        model,
-                        stale_payload,
-                        fetch_status="degraded",
-                        notice=(
-                            "后台刷新领星产品表现数据失败，当前展示最近一次可用数据；"
-                            f"原因：{state['error']}"
-                        ),
-                    )
                 raise HTTPException(status_code=502, detail=f"领星产品表现数据获取失败：{state['error']}")
             result = state.get("result")
             if result is not None:
@@ -7064,7 +6989,7 @@ async def amazon_ads_charts(
         stale_payload or {"rows": []},
         fetch_status="refreshing" if stale_payload else "preparing",
         notice=(
-            "已开始后台刷新领星产品表现数据，当前展示最近一次可用数据。"
+            "已开始后台刷新领星产品表现数据，请等待抓取完成后查看。"
             if stale_payload
             else "广告周度图表需要抓取较多站点与周份数据，已在后台执行，请稍候。"
         ),
@@ -7217,8 +7142,8 @@ async def amazon_dashboard(
         raise HTTPException(status_code=422, detail="日期不能晚于今天")
     if start_date > end_date or (end_date - start_date).days > AMAZON_MAX_DATE_RANGE_DAYS:
         raise HTTPException(status_code=422, detail=f"日期范围无效，最多支持 {AMAZON_MAX_DATE_RANGE_DAYS} 天")
-    if not os.environ.get("LINGXING_APP_ID") or not os.environ.get("LINGXING_APP_SECRET"):
-        raise HTTPException(status_code=503, detail="领星 API 尚未配置")
+    if not lingxing_mcp_keys():
+        raise HTTPException(status_code=503, detail="领星 MCP 尚未配置")
     selected_series = set(series or AMAZON_SERIES)
     selected_products = {re.sub(r"-(黑|银|橙)$", r"-\1色", str(value)) for value in (products or AMAZON_PRODUCTS)}
     if not selected_series or any(value not in AMAZON_SERIES for value in selected_series):
@@ -7271,7 +7196,10 @@ async def amazon_dashboard(
     except RuntimeError as exc:
         message = str(exc)
         if _is_lingxing_mcp_rate_limit_error(exc):
-            raise HTTPException(status_code=429, detail="领星产品表现接口限流，请稍后重试") from exc
+            raise HTTPException(
+                status_code=429,
+                detail=f"产品汇总数据获取失败：{message}；已阻止降级展示",
+            ) from exc
         raise HTTPException(status_code=502, detail=f"产品汇总数据获取失败：{message}") from exc
     except Exception as exc:
         print(f"amazon-dashboard error: {type(exc).__name__}: {exc}", flush=True)
@@ -8204,8 +8132,8 @@ async def amazon_stores(
 ):
     require_business_access(x_sync_key, allow_public=True)
     """Return read-only Amazon stores without exposing credentials."""
-    if not os.environ.get("LINGXING_APP_ID") or not os.environ.get("LINGXING_APP_SECRET"):
-        raise HTTPException(status_code=503, detail="领星 API 尚未配置")
+    if not lingxing_mcp_keys():
+        raise HTTPException(status_code=503, detail="领星 MCP 尚未配置")
     try:
         raw_stores = await lingxing_store_rows()
         stores = []
@@ -8222,7 +8150,8 @@ async def amazon_stores(
                 "status": int(item.get("status") or 0),
             })
         stores.sort(key=lambda item: (AMAZON_SITE_ORDER.index(item["country"]) if item["country"] in AMAZON_SITE_ORDER else len(AMAZON_SITE_ORDER), item["name"], str(item["sid"] or "")))
-        return {"stores": stores, "count": len(stores)}
+        quality = _lingxing_store_source_message() or {"store_catalog_source": "openapi"}
+        return {"stores": stores, "count": len(stores), "data_quality": quality}
     except httpx.HTTPStatusError as exc:
         raise HTTPException(status_code=502, detail=f"领星店铺列表请求失败：HTTP {exc.response.status_code}") from exc
     except Exception as exc:
