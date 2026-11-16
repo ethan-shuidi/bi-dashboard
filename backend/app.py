@@ -257,6 +257,8 @@ _lingxing_performance_last_call = 0.0
 _lingxing_ad_report_lock = asyncio.Lock()
 _lingxing_ad_report_last_call = 0.0
 _lingxing_store_lock = asyncio.Lock()
+_lingxing_store_failure_cache: dict[str, tuple[float, str]] = {}
+_lingxing_openapi_store_failure_cache: tuple[float, str] | None = None
 _lingxing_mcp_metadata_lock = asyncio.Lock()
 _lingxing_mcp_shop_lock = asyncio.Lock()
 _keyword_dashboard_fetch_lock = asyncio.Lock()
@@ -488,6 +490,12 @@ AMAZON_CACHE_TTL_SECONDS = 600
 AMAZON_ADS_CHART_BACKGROUND_REQUEST_THRESHOLD = 12
 AMAZON_ADS_CHART_JOB_RESULT_TTL_SECONDS = 600
 LINGXING_STORE_CACHE_TTL_SECONDS = 900
+LINGXING_STORE_FAILURE_CACHE_TTL_SECONDS = float(
+    os.environ.get("LINGXING_STORE_FAILURE_CACHE_TTL_SECONDS", "30")
+)
+LINGXING_OPENAPI_STORE_FAILURE_CACHE_TTL_SECONDS = float(
+    os.environ.get("LINGXING_OPENAPI_STORE_FAILURE_CACHE_TTL_SECONDS", "60")
+)
 LINGXING_MCP_METADATA_TTL_SECONDS = 3600
 LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS = float(
     os.environ.get("LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", "3")
@@ -2093,8 +2101,6 @@ async def amazon_sales_actual_rows(
         if not sid_map:
             raise HTTPException(status_code=502, detail="领星店铺列表获取失败") from exc
         store_rows = []
-    if refresh:
-        _amazon_cache.clear_current_namespace()
     # A single site reports in that site's native marketplace currency.  For
     # all sites, fetch product performance in native currency and convert it
     # with the same FX source/date used by the campaign report.
@@ -2120,6 +2126,7 @@ async def amazon_sales_actual_rows(
         store_rows,
         performance_currency,
         asin_mapping,
+        force_refresh=refresh,
     )
     periodic_rows = await amazon_convert_sales_money_rows(
         periodic["rows"], requested_currency, actual_end,
@@ -2316,20 +2323,29 @@ def amazon_sales_target_number(raw: Any) -> float | None:
 
 
 async def lingxing_store_rows() -> list[dict[str, Any]]:
+    global _lingxing_openapi_store_failure_cache
     cache_key = ("lingxing-stores",)
     cached = _amazon_cache.get(cache_key)
     if cached and time.monotonic() - cached[0] < LINGXING_STORE_CACHE_TTL_SECONDS:
         _lingxing_store_source.set(str(cached[2] or "openapi"))
         return list(cached[1])
+    cached_failure = _cached_lingxing_store_failure()
+    if cached_failure is not None:
+        raise cached_failure
     async with _lingxing_store_lock:
         cached = _amazon_cache.get(cache_key)
         if cached and time.monotonic() - cached[0] < LINGXING_STORE_CACHE_TTL_SECONDS:
             _lingxing_store_source.set(str(cached[2] or "openapi"))
             return list(cached[1])
+        cached_failure = _cached_lingxing_store_failure()
+        if cached_failure is not None:
+            raise cached_failure
         try:
             body = await _lingxing_openapi_store_rows()
+            _lingxing_openapi_store_failure_cache = None
             rows = lingxing_rows(body)
             _lingxing_store_source.set("openapi")
+            _lingxing_store_failure_cache.clear()
             _amazon_cache[cache_key] = (time.monotonic(), rows, "openapi")
             return rows
         except (RuntimeError, httpx.HTTPError) as exc:
@@ -2338,24 +2354,75 @@ async def lingxing_store_rows() -> list[dict[str, Any]]:
             # LingXing MCP shop catalogue can provide the same sid/profile
             # mapping without downgrading product or campaign metrics.
             openapi_error = exc
+            _lingxing_openapi_store_failure_cache = (
+                time.monotonic(),
+                _lingxing_error_summary(openapi_error),
+            )
             if not _is_lingxing_store_catalog_fallback_error(exc) or not lingxing_mcp_keys():
-                if isinstance(openapi_error, RuntimeError):
-                    raise openapi_error
-                raise RuntimeError(f"LingXing API failed: {openapi_error}") from openapi_error
+                failure = openapi_error if isinstance(openapi_error, RuntimeError) else RuntimeError(
+                    f"LingXing API failed: {openapi_error}"
+                )
+                _remember_lingxing_store_failure(_lingxing_error_summary(failure))
+                raise failure from openapi_error
             try:
                 async with httpx.AsyncClient(timeout=45) as client:
                     rows = _normalize_lingxing_mcp_store_rows(
                         await lingxing_mcp_shop_rows(client)
                     )
             except (RuntimeError, httpx.HTTPError) as mcp_exc:
-                raise RuntimeError(
+                failure = RuntimeError(
                     "LingXing store catalogue failed: "
                     f"OpenAPI {_lingxing_error_summary(openapi_error)}; "
                     f"MCP {_lingxing_error_summary(mcp_exc)}"
-                ) from mcp_exc
+                )
+                _remember_lingxing_store_failure(_lingxing_error_summary(failure))
+                raise failure from mcp_exc
             _lingxing_store_source.set("mcp_fallback")
+            _lingxing_store_failure_cache.clear()
             _amazon_cache[cache_key] = (time.monotonic(), rows, "mcp_fallback")
             return rows
+
+
+def _cached_lingxing_store_failure() -> RuntimeError | None:
+    """Return a recent store-catalogue failure without retrying LingXing."""
+
+    if not _lingxing_store_failure_cache:
+        return None
+    stored_at, summary = next(iter(_lingxing_store_failure_cache.items()))[1]
+    if time.monotonic() - stored_at >= LINGXING_STORE_FAILURE_CACHE_TTL_SECONDS:
+        _lingxing_store_failure_cache.clear()
+        return None
+    return RuntimeError(f"LingXing store catalogue failed recently: {summary}")
+
+
+def _remember_lingxing_store_failure(summary: str) -> None:
+    _lingxing_store_failure_cache.clear()
+    _lingxing_store_failure_cache["stores"] = (time.monotonic(), summary)
+
+
+def _lingxing_store_failure_snapshot() -> dict[str, Any] | None:
+    if not _lingxing_store_failure_cache:
+        return None
+    stored_at, summary = next(iter(_lingxing_store_failure_cache.items()))[1]
+    remaining = max(0.0, LINGXING_STORE_FAILURE_CACHE_TTL_SECONDS - (time.monotonic() - stored_at))
+    return {
+        "retry_in_seconds": round(remaining, 1),
+        "summary": summary,
+    }
+
+
+def _lingxing_openapi_store_failure_snapshot() -> dict[str, Any] | None:
+    if _lingxing_openapi_store_failure_cache is None:
+        return None
+    stored_at, summary = _lingxing_openapi_store_failure_cache
+    remaining = max(
+        0.0,
+        LINGXING_OPENAPI_STORE_FAILURE_CACHE_TTL_SECONDS - (time.monotonic() - stored_at),
+    )
+    return {
+        "retry_in_seconds": round(remaining, 1),
+        "summary": summary,
+    }
 
 
 def _lingxing_error_summary(error: BaseException) -> str:
@@ -2421,10 +2488,19 @@ def _normalize_lingxing_mcp_store_rows(rows: list[dict[str, Any]]) -> list[dict[
 
 
 async def _lingxing_openapi_store_rows() -> dict[str, Any]:
-        last_error: RuntimeError | None = None
+    global _lingxing_openapi_store_failure_cache
+    failure = _lingxing_openapi_store_failure_snapshot()
+    if failure is not None:
+        raise RuntimeError(
+            "LingXing OpenAPI store catalogue failed recently: "
+            f"{failure['summary']} (retry in {failure['retry_in_seconds']}s)"
+        )
+    last_error: RuntimeError | None = None
+    try:
         for attempt in range(5):
             try:
                 body = await lingxing_get("/erp/sc/data/seller/lists")
+                _lingxing_openapi_store_failure_cache = None
                 return body
             except RuntimeError as exc:
                 last_error = exc
@@ -2433,9 +2509,19 @@ async def _lingxing_openapi_store_rows() -> dict[str, Any]:
                     raise
                 if attempt < 4:
                     await asyncio.sleep(2 ** attempt)
-        if last_error:
-            raise last_error
-        return {}
+    except RuntimeError as exc:
+        _lingxing_openapi_store_failure_cache = (
+            time.monotonic(),
+            _lingxing_error_summary(exc),
+        )
+        raise
+    if last_error:
+        _lingxing_openapi_store_failure_cache = (
+            time.monotonic(),
+            _lingxing_error_summary(last_error),
+        )
+        raise last_error
+    return {}
 
 
 def amazon_sid_accounts(
@@ -3473,6 +3559,9 @@ def status():
         "amazon_mcp_configured": amazon_mcp_configured,
         "amazon_openapi_configured": amazon_openapi_configured,
         "sync_mode": "on_demand",
+        "amazon_mcp_pool": _lingxing_mcp_pool_status(),
+        "lingxing_store_failure": _lingxing_store_failure_snapshot(),
+        "lingxing_openapi_store_failure": _lingxing_openapi_store_failure_snapshot(),
     }
 
 
@@ -4543,6 +4632,10 @@ def _is_lingxing_mcp_invalid_key_error(error: BaseException) -> bool:
     )
 
 
+def _is_lingxing_mcp_server_error(error: BaseException) -> bool:
+    return isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in (401, 403, 429)
+
+
 def _is_lingxing_mcp_rate_limit_message(message: Any) -> bool:
     return _is_lingxing_mcp_rate_limit_error(RuntimeError(str(message)))
 
@@ -4563,12 +4656,139 @@ def _is_lingxing_mcp_transport_error(error: BaseException) -> bool:
     return isinstance(error, httpx.TransportError)
 
 
-def _log_lingxing_mcp_transport_error(operation: str, digest: str, error: BaseException) -> None:
+def _lingxing_mcp_error_kind(error: BaseException) -> str:
+    if _is_lingxing_mcp_rate_limit_error(error):
+        return "rate_limited"
+    if _is_lingxing_mcp_invalid_key_error(error):
+        return "invalid_key"
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
+        return "invalid_key"
+    if _is_lingxing_mcp_server_error(error):
+        return "server_error"
+    if _is_lingxing_mcp_transport_error(error):
+        return "transport"
+    return "business_error"
+
+
+def _lingxing_mcp_safe_summary(error: BaseException) -> str:
+    """Return a bounded, credential-free upstream summary for diagnostics."""
+
+    text = _lingxing_mcp_error_summary(error)
+    if not isinstance(text, str):
+        text = type(error).__name__
+    text = re.sub(
+        r"(?i)(authorization|x-mcp-key|token|secret|password)\s*[:=]\s*\S+",
+        r"\1=[redacted]",
+        text,
+    )
+    return text[:240] or type(error).__name__
+
+
+def _remember_lingxing_mcp_error(
+    operation: str,
+    digest: str,
+    error: BaseException,
+) -> str:
+    state = _lingxing_mcp_key_states.setdefault(
+        digest,
+        {"last_call": 0.0, "cooldown_until": 0.0, "invalid_until": 0.0, "queued": 0},
+    )
+    kind = _lingxing_mcp_error_kind(error)
+    summary = _lingxing_mcp_safe_summary(error)
+    state.update({
+        "last_error_kind": kind,
+        "last_error_at": time.time(),
+        "last_error_operation": operation,
+        "last_error_summary": summary,
+    })
     print(
-        "LingXing MCP transport error: "
-        f"operation={operation} key={digest[:8]} error={_lingxing_mcp_error_summary(error)}",
+        "LingXing MCP upstream error: "
+        f"operation={operation} key={digest[:8]} kind={kind} summary={summary}",
         flush=True,
     )
+    return kind
+
+
+def _lingxing_mcp_pool_status() -> dict[str, Any]:
+    """Expose only channel state and hashes, never configured credentials."""
+
+    now = time.monotonic()
+    channels: list[dict[str, Any]] = []
+    for key in lingxing_mcp_keys():
+        digest = _lingxing_mcp_state_key(key)
+        raw_state = _lingxing_mcp_key_states.get(digest, {})
+        invalid_remaining = max(0.0, float(raw_state.get("invalid_until", 0.0) or 0.0) - now)
+        rate_remaining = max(0.0, float(raw_state.get("cooldown_until", 0.0) or 0.0) - now)
+        if invalid_remaining:
+            channel_status = "invalid_key_cooldown"
+        elif rate_remaining:
+            channel_status = "rate_limit_cooldown"
+        else:
+            channel_status = "normal"
+        last_error_at = raw_state.get("last_error_at")
+        channels.append({
+            "key_digest": digest[:8],
+            "status": channel_status,
+            "rate_limit_retry_in_seconds": round(rate_remaining, 1),
+            "invalid_key_retry_in_seconds": round(invalid_remaining, 1),
+            "min_interval_wait_in_seconds": round(max(
+                0.0,
+                float(raw_state.get("last_call", 0.0) or 0.0)
+                + LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS - now,
+            ), 1),
+            "queued": int(raw_state.get("queued", 0) or 0),
+            "last_error_kind": raw_state.get("last_error_kind"),
+            "last_error_operation": raw_state.get("last_error_operation"),
+            "last_error_at": (
+                datetime.fromtimestamp(float(last_error_at), timezone.utc).isoformat()
+                if last_error_at is not None else None
+            ),
+            "last_success_at": (
+                datetime.fromtimestamp(float(raw_state["last_success_at"]), timezone.utc).isoformat()
+                if raw_state.get("last_success_at") is not None else None
+            ),
+        })
+    rate_limited = [item for item in channels if item["status"] == "rate_limit_cooldown"]
+    all_rate_limited = bool(channels) and len(rate_limited) == len(channels)
+    simultaneous = False
+    if all_rate_limited:
+        timestamps = [
+            datetime.fromisoformat(str(item["last_error_at"])).timestamp()
+            for item in rate_limited
+            if item["last_error_at"]
+        ]
+        simultaneous = bool(timestamps) and max(timestamps) - min(timestamps) <= 30
+    return {
+        "configured_channels": len(channels),
+        "all_channels_rate_limited": all_rate_limited,
+        "rate_limited_channels": len(rate_limited),
+        "simultaneous_rate_limit_pattern": simultaneous,
+        "earliest_retry_in_seconds": round(min(
+            (
+                item["rate_limit_retry_in_seconds"]
+                for item in channels
+                if item["rate_limit_retry_in_seconds"] > 0
+            ),
+            default=0.0,
+        ), 1),
+        "channels": channels,
+    }
+
+
+def _lingxing_store_catalog_http_error(error: BaseException) -> HTTPException:
+    if _is_lingxing_mcp_rate_limit_error(error):
+        retry = _lingxing_mcp_pool_status()["earliest_retry_in_seconds"]
+        suffix = f"，最早约 {retry:.0f} 秒后可重试" if retry else "，请稍后重试"
+        return HTTPException(status_code=429, detail=f"领星店铺列表接口限流{suffix}")
+    if isinstance(error, httpx.TransportError):
+        return HTTPException(
+            status_code=504,
+            detail=f"领星店铺列表连接失败：{_lingxing_error_summary(error)}",
+        )
+    summary = _lingxing_error_summary(error)
+    if _is_lingxing_store_catalog_fallback_error(error):
+        return HTTPException(status_code=502, detail=f"领星 OpenAPI 店铺授权失败：{summary}")
+    return HTTPException(status_code=502, detail=f"领星店铺列表获取失败：{summary}")
 
 
 async def lingxing_mcp_raw(
@@ -4618,7 +4838,24 @@ async def lingxing_mcp_raw(
                     )
                 )
             if not available:
-                raise RuntimeError("LingXing MCP request failed: 认证请求过于频繁，冷却中请稍后重试")
+                invalid_active = [
+                    state for state in _lingxing_mcp_key_states.values()
+                    if now < float(state.get("invalid_until", 0.0) or 0.0)
+                ]
+                if invalid_active and len(invalid_active) == len(keys):
+                    raise RuntimeError("LingXing MCP request failed: 所有 MCP Key 均无效或已失效")
+                retry_after = min(
+                    (
+                        float(state.get("cooldown_until", 0.0) or 0.0)
+                        for state in _lingxing_mcp_key_states.values()
+                        if now < float(state.get("cooldown_until", 0.0) or 0.0)
+                    ),
+                    default=now,
+                ) - now
+                raise RuntimeError(
+                    "LingXing MCP request failed: 认证请求过于频繁，"
+                    f"全部通道冷却中，最早约 {max(0.0, retry_after):.0f} 秒后可重试"
+                )
             _, _, _, digest, key = min(available)
             state = _lingxing_mcp_key_states[digest]
             state["queued"] = int(state.get("queued", 0)) + 1
@@ -4647,8 +4884,10 @@ async def lingxing_mcp_raw(
                     response.raise_for_status()
                     result = _lingxing_mcp_result(_lingxing_mcp_json_body(response))
                     state["cooldown_until"] = 0.0
+                    state["last_success_at"] = time.time()
                     return result
                 except (RuntimeError, httpx.HTTPStatusError, httpx.TransportError) as exc:
+                    _remember_lingxing_mcp_error(operation, digest, exc)
                     rate_limited = _is_lingxing_mcp_rate_limit_error(exc)
                     invalid_key = _is_lingxing_mcp_invalid_key_error(exc)
                     state["last_call"] = time.monotonic()
@@ -4663,7 +4902,6 @@ async def lingxing_mcp_raw(
                     if not rate_limited:
                         if _is_lingxing_mcp_transport_error(exc):
                             exhausted_keys.add(digest)
-                            _log_lingxing_mcp_transport_error(operation, digest, exc)
                             if len(exhausted_keys) == len(keys):
                                 raise RuntimeError(
                                     "LingXing MCP transport error after "
@@ -4671,7 +4909,15 @@ async def lingxing_mcp_raw(
                                 ) from exc
                             continue
                         raise
-                    state["cooldown_until"] = time.monotonic() + LINGXING_MCP_RATE_LIMIT_COOLDOWN_SECONDS
+                    # Stagger releases a little so a pool cannot burst every
+                    # channel at the same instant when an account-level quota
+                    # has just rejected all of them.
+                    jitter_seconds = (int(digest[:8], 16) % 5000) / 1000.0
+                    state["cooldown_until"] = (
+                        time.monotonic()
+                        + LINGXING_MCP_RATE_LIMIT_COOLDOWN_SECONDS
+                        + jitter_seconds
+                    )
                     # Preserve the historical bounded retry schedule for a
                     # single-key deployment. A pool moves to its next channel;
                     # after every channel is exhausted the final rate limit is
@@ -7175,8 +7421,6 @@ async def amazon_dashboard(
     except Exception as exc:
         print(f"amazon-dashboard store-list error: {type(exc).__name__}: {exc}", flush=True)
         raise HTTPException(status_code=502, detail=f"领星店铺列表获取失败：{type(exc).__name__}") from exc
-    if refresh:
-        _amazon_cache.clear_current_namespace()
     asin_mapping = amazon_data_source_mapping_snapshot()
     try:
         return await amazon_dashboard_periodic(
@@ -7190,6 +7434,7 @@ async def amazon_dashboard(
             store_rows,
             requested_currency,
             asin_mapping,
+            force_refresh=refresh,
         )
     except httpx.HTTPStatusError as exc:
         raise HTTPException(status_code=502, detail=f"产品表现请求失败：HTTP {exc.response.status_code}") from exc
@@ -8152,10 +8397,10 @@ async def amazon_stores(
         stores.sort(key=lambda item: (AMAZON_SITE_ORDER.index(item["country"]) if item["country"] in AMAZON_SITE_ORDER else len(AMAZON_SITE_ORDER), item["name"], str(item["sid"] or "")))
         quality = _lingxing_store_source_message() or {"store_catalog_source": "openapi"}
         return {"stores": stores, "count": len(stores), "data_quality": quality}
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=f"领星店铺列表请求失败：HTTP {exc.response.status_code}") from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail="领星店铺列表获取失败") from exc
+    except BaseException as exc:
+        if isinstance(exc, HTTPException):
+            raise
+        raise _lingxing_store_catalog_http_error(exc) from exc
 
 
 @app.get("/api/amazon/date-context")

@@ -166,6 +166,11 @@ def mcp_metadata_responses_without_versions(tool_id: str):
 def reset_mcp_test_state():
     _reset_lingxing_mcp_metadata_cache()
     _amazon_cache.pop(("lingxing-mcp-ad-shops",), None)
+    _amazon_cache.pop(("lingxing-stores",), None)
+    app_module._lingxing_store_failure_cache.clear()
+    app_module._lingxing_openapi_store_failure_cache = None
+    app_module._lingxing_mcp_key_states.clear()
+    app_module._lingxing_store_source.set(None)
 
 
 class AmazonDashboardPeriodTests(unittest.TestCase):
@@ -581,6 +586,80 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "invalid business response"):
                 asyncio.run(app_module.lingxing_store_rows())
         mcp_mock.assert_not_awaited()
+
+    def test_store_catalog_failure_is_negatively_cached(self):
+        openapi_error = RuntimeError("LingXing API failed: invalid business response")
+        openapi_mock = AsyncMock(side_effect=openapi_error)
+        mcp_mock = AsyncMock(return_value=[{"sid": 101, "country": "US"}])
+        environment = {"LINGXING_MCP_KEY": "test-mcp-key"}
+
+        with patch.dict(os.environ, environment), \
+             patch.object(app_module, "_lingxing_openapi_store_rows", new=openapi_mock), \
+             patch.object(app_module, "lingxing_mcp_shop_rows", new=mcp_mock):
+            with self.assertRaisesRegex(RuntimeError, "invalid business response"):
+                asyncio.run(app_module.lingxing_store_rows())
+            with self.assertRaisesRegex(RuntimeError, "failed recently"):
+                asyncio.run(app_module.lingxing_store_rows())
+
+        self.assertEqual(openapi_mock.await_count, 1)
+        self.assertEqual(mcp_mock.await_count, 0)
+        self.assertIsNotNone(app_module._lingxing_store_failure_snapshot())
+
+    def test_status_exposes_key_pool_without_key_material(self):
+        environment = {
+            "LINGXING_MCP_KEY": "primary-secret-value",
+            "LINGXING_API_KEY2": "secondary-secret-value",
+        }
+        with patch.dict(os.environ, environment):
+            result = app_module.status()
+
+        pool = result["amazon_mcp_pool"]
+        self.assertEqual(pool["configured_channels"], 2)
+        self.assertEqual(len({item["key_digest"] for item in pool["channels"]}), 2)
+        self.assertTrue(all(len(item["key_digest"]) == 8 for item in pool["channels"]))
+        serialized = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn("primary-secret-value", serialized)
+        self.assertNotIn("secondary-secret-value", serialized)
+
+    def test_store_endpoint_classifies_rate_limit_and_openapi_authorization_failure(self):
+        rate_limit = RuntimeError("LingXing MCP request failed: 认证请求过于频繁，请稍后重试")
+        auth_failure = RuntimeError("LingXing token request failed: app authentication failed")
+        with patch.dict(os.environ, {"LINGXING_MCP_KEY": "test-mcp-key"}), \
+             patch("app.lingxing_store_rows", new=AsyncMock(side_effect=[rate_limit, auth_failure])), \
+             TestClient(app_module.app, raise_server_exceptions=False) as client:
+            limited = client.get("/api/amazon/stores")
+            unauthorized = client.get("/api/amazon/stores")
+
+        self.assertEqual(limited.status_code, 429)
+        self.assertIn("领星店铺列表接口限流", limited.json()["detail"])
+        self.assertEqual(unauthorized.status_code, 502)
+        self.assertIn("领星 OpenAPI 店铺授权失败", unauthorized.json()["detail"])
+
+    def test_dashboard_refresh_forces_periodic_fetch_without_clearing_unrelated_cache(self):
+        protected = (time.monotonic(), {"value": 1})
+        protected_storage_key = ("amazon-product-dashboard", ("protected-namespace",))
+        dict.__setitem__(_amazon_cache, protected_storage_key, protected)
+        periodic = AsyncMock(return_value={"rows": [], "data_quality": {}})
+        environment = {
+            "LINGXING_MCP_KEY": "test-mcp-key",
+            "LINGXING_SIDS_JSON": json.dumps({"美国": {"sid": 101}}, ensure_ascii=False),
+        }
+        with patch.dict(os.environ, environment), \
+             patch("app.amazon_data_source_mapping_snapshot", new=dict), \
+             patch("app.amazon_dashboard_periodic", new=periodic), TestClient(
+                 app_module.app, raise_server_exceptions=False,
+             ) as client:
+            response = client.get(
+                "/api/amazon/dashboard"
+                "?comparison=%E5%91%A8&start_date=2026-10-05&end_date=2026-10-11"
+                "&site=%E7%BE%8E%E5%9B%BD&refresh=true"
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"rows": [], "data_quality": {}})
+        self.assertTrue(periodic.call_args.kwargs["force_refresh"])
+        self.assertIn(protected_storage_key, _amazon_cache)
+        self.assertEqual(dict.__getitem__(_amazon_cache, protected_storage_key), protected)
 
     def test_lingxing_mcp_key_pool_includes_four_independent_keys(self):
         environment = {
