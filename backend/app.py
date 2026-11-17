@@ -2796,6 +2796,7 @@ def ad_report_type(row: dict[str, Any]) -> str:
     def classify(value: Any) -> str:
         text = str(value or "").strip().upper().replace("-", "_")
         if not text: return ""
+        if text in {"FFC", "FULL_FUNNEL", "FULL FUNNEL", "SPONSORED_FULL_FUNNEL"} or text.startswith("FFC"): return "FFC"
         if text in {"SBV", "VIDEO", "SPONSORED_BRANDS_VIDEO"} or text.startswith("SBV") or "VIDEO" in text: return "SBV"
         if text in {"SP", "SPONSORED_PRODUCTS"} or text.startswith("SP"): return "SP"
         if text in {"SB", "SB2", "HSA", "SPONSORED_BRANDS", "PRODUCT_COLLECTION"} or text.startswith("SB"): return "SB"
@@ -5321,8 +5322,9 @@ def _strategy_campaign_data_quality(
     errors = [error for quality in qualities for error in quality.get("errors", [])]
     expected_values = [quality.get("campaign_expected") for quality in qualities]
     expected = sum(value for value in expected_values if value is not None) if qualities and all(value is not None for value in expected_values) else None
-    type_counts = {ad_type: 0 for ad_type in ("SP", "SB", "SBV", "SD")}
+    type_counts = {ad_type: 0 for ad_type in ("SP", "SB", "SBV", "SD", "FFC")}
     missing_type_rows = 0
+    untyped_diagnostics: list[dict[str, Any]] = []
     for _, _, raw_rows, _ in fetched:
         for raw in raw_rows:
             ad_type = ad_report_type(raw)
@@ -5330,7 +5332,11 @@ def _strategy_campaign_data_quality(
                 type_counts[ad_type] += 1
             else:
                 missing_type_rows += 1
+                if len(untyped_diagnostics) < 3:
+                    untyped_diagnostics.append(_strategy_untyped_campaign_diagnostic(raw))
     if missing_type_rows:
+        diagnostic_text = json.dumps(untyped_diagnostics, ensure_ascii=False, separators=(",", ":"))
+        print(f"strategy untyped campaign diagnostics: {diagnostic_text}", flush=True)
         errors.insert(0, f"{missing_type_rows} campaign rows have no recognizable ad type")
     complete = (
         bool(qualities)
@@ -5347,13 +5353,63 @@ def _strategy_campaign_data_quality(
         "campaign_rows": sum(int(quality.get("campaign_rows") or 0) for quality in qualities),
         "campaign_expected": expected,
         "profile_found": bool(qualities) and all(bool(quality.get("profile_found")) for quality in qualities),
-        "types_present": all(type_counts[ad_type] > 0 for ad_type in type_counts),
+        "types_present": all(type_counts[ad_type] > 0 for ad_type in ("SP", "SB", "SBV", "SD")),
         "type_counts": type_counts,
         "complete": complete,
         "errors": errors,
         "campaign_inventory_complete": complete,
         "cacheable": cacheable,
         "unassigned_campaigns_included": True,
+    }
+
+
+def _strategy_untyped_campaign_diagnostic(row: dict[str, Any]) -> dict[str, Any]:
+    """Return a bounded, non-secret field summary for an untyped campaign.
+
+    The strategy board intentionally fails closed when Amazon's on-site ad type
+    is unknown.  This summary makes a production schema change actionable
+    without dumping metrics or credentials into logs or API errors.
+    """
+    sensitive_tokens = ("token", "secret", "password", "authorization", "cookie", "apikey", "api_key")
+    type_tokens = (
+        "adtype", "adstype", "advertisingtype", "advertisetype", "sponsoredtype",
+        "creativetype", "campaigntype", "campaignformat", "adformat", "adproduct",
+        "producttype", "classification", "format", "type",
+    )
+    type_fields: dict[str, Any] = {}
+    field_names: list[str] = []
+
+    def walk(value: Any, path: str = "", depth: int = 0) -> None:
+        if depth > 4 or len(field_names) >= 80:
+            return
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                name = str(key)
+                child_path = f"{path}.{name}" if path else name
+                normalized = _normalized_field_name(child_path)
+                if not any(token in normalized for token in sensitive_tokens):
+                    if len(field_names) < 80:
+                        field_names.append(child_path)
+                    if any(token in normalized for token in type_tokens) and len(type_fields) < 30:
+                        if isinstance(nested, (dict, list, tuple, set)):
+                            type_fields[child_path] = "structured"
+                        elif nested is None:
+                            type_fields[child_path] = None
+                        else:
+                            rendered = str(nested)
+                            type_fields[child_path] = rendered[:160]
+                walk(nested, child_path, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for index, nested in enumerate(value[:20]):
+                walk(nested, f"{path}[{index}]", depth + 1)
+
+    walk(row)
+    return {
+        "campaign_id": ad_report_campaign_id(row)[:120],
+        "campaign_name": ad_report_campaign_name(row)[:240],
+        "store_sid": ad_report_store_sid(row)[:60],
+        "type_fields": type_fields,
+        "field_names": field_names,
     }
 
 

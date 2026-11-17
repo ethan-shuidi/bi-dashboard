@@ -104,6 +104,7 @@ from app import (
     _lingxing_store_source,
     _lingxing_store_source_message,
     _strategy_campaign_data_quality,
+    _strategy_untyped_campaign_diagnostic,
     ad_report_type,
     fetch_mcp_product_performance,
     fetch_product_performance,
@@ -1227,6 +1228,11 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertEqual(ad_report_type({"sponsored_type": "SB2", "campaign_name": "US-TN10-C-SBV-MK-E"}), "SBV")
         self.assertEqual(ad_report_type({"sponsored_type": "SB2", "campaign_name": "US-TN10-C-SB-MK-E"}), "SB")
 
+    def test_full_funnel_campaign_is_classified_as_ffc(self):
+        self.assertEqual(ad_report_type({"ads_type": "ffc"}), "FFC")
+        self.assertEqual(ad_report_type({"sponsored_type": "ffc"}), "FFC")
+        self.assertEqual(ad_report_type({"sponsored_type": "FULL_FUNNEL"}), "FFC")
+
     def test_strategy_data_quality_reports_counts_and_type_presence(self):
         raw_rows = [
             {"sponsored_type": "SP"},
@@ -1245,9 +1251,31 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         quality = _strategy_campaign_data_quality(fetched)
         self.assertTrue(quality["complete"])
         self.assertTrue(quality["types_present"])
-        self.assertEqual(quality["type_counts"], {"SP": 1, "SB": 1, "SBV": 1, "SD": 1})
+        self.assertEqual(quality["type_counts"], {"SP": 1, "SB": 1, "SBV": 1, "SD": 1, "FFC": 0})
         self.assertEqual(quality["campaign_rows"], 4)
         self.assertEqual(quality["campaign_expected"], 4)
+
+    def test_strategy_data_quality_accepts_ffc_without_requiring_it(self):
+        raw_rows = [
+            {"sponsored_type": "SP"},
+            {"sponsored_type": "SB"},
+            {"sponsored_type": "SBV"},
+            {"sponsored_type": "SD"},
+            {"ads_type": "ffc"},
+        ]
+        fetched = [(
+            "美国", "US", raw_rows,
+            [{
+                "source": "mcp", "mcp_ok": True, "campaign_pages": 3,
+                "campaign_rows": 5, "campaign_expected": 5,
+                "profile_found": True, "complete": True, "errors": [],
+            }],
+        )]
+        quality = _strategy_campaign_data_quality(fetched)
+        self.assertTrue(quality["complete"])
+        self.assertTrue(quality["campaign_inventory_complete"])
+        self.assertTrue(quality["types_present"])
+        self.assertEqual(quality["type_counts"], {"SP": 1, "SB": 1, "SBV": 1, "SD": 1, "FFC": 1})
 
     def test_strategy_data_quality_rejects_and_does_not_cache_untyped_campaigns(self):
         fetched = [(
@@ -1264,6 +1292,21 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertFalse(quality["campaign_inventory_complete"])
         self.assertFalse(quality["cacheable"])
         self.assertIn("no recognizable ad type", quality["errors"][0])
+
+    def test_strategy_untyped_campaign_diagnostic_is_bounded_and_redacted(self):
+        diagnostic = _strategy_untyped_campaign_diagnostic({
+            "campaign_id": "123",
+            "campaign_name": "SB campaign",
+            "sponsored_type": "",
+            "creative_type": {"nested": "unknown-format"},
+            "api_token": "must-not-appear",
+            "nested": {"api_key": "must-not-appear"},
+        })
+        self.assertEqual(diagnostic["campaign_id"], "123")
+        self.assertEqual(diagnostic["campaign_name"], "SB campaign")
+        self.assertEqual(diagnostic["type_fields"]["sponsored_type"], "")
+        self.assertEqual(diagnostic["type_fields"]["creative_type.nested"], "unknown-format")
+        self.assertNotIn("must-not-appear", json.dumps(diagnostic, ensure_ascii=False))
 
     def test_strategy_board_fails_closed_for_non_rate_limit_errors(self):
         incomplete = CampaignReportResult(
