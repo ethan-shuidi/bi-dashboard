@@ -258,7 +258,7 @@ _lingxing_ad_report_lock = asyncio.Lock()
 _lingxing_ad_report_last_call = 0.0
 _lingxing_store_lock = asyncio.Lock()
 _lingxing_store_failure_cache: dict[str, tuple[float, str]] = {}
-_lingxing_openapi_store_failure_cache: tuple[float, str] | None = None
+_lingxing_openapi_store_failure_cache: tuple[float, str, bool] | None = None
 _lingxing_mcp_metadata_lock = asyncio.Lock()
 _lingxing_mcp_shop_lock = asyncio.Lock()
 _keyword_dashboard_fetch_lock = asyncio.Lock()
@@ -305,6 +305,21 @@ _amazon_ads_chart_jobs: dict[tuple[Any, ...], dict[str, Any]] = {}
 _amazon_ads_chart_job_gate = asyncio.Semaphore(1)
 _amazon_inflight_payloads: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
 _amazon_sales_dashboard_jobs: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+class LingXingOpenAPIStoreCatalogError(RuntimeError):
+    """Preserve the original OpenAPI catalogue failure classification.
+
+    A plain ``RuntimeError`` loses whether the original failure was eligible
+    for the metadata-only MCP fallback once its message is negatively cached.
+    Keeping that classification on the exception prevents recursive
+    ``failed recently`` wrappers from turning a recoverable auth/rate-limit
+    outage into a blocked dashboard.
+    """
+
+    def __init__(self, summary: str, fallback_eligible: bool) -> None:
+        super().__init__(summary)
+        self.fallback_eligible = fallback_eligible
 
 
 class ModuleScopedCache(dict[tuple[str, tuple[Any, ...]], tuple[float, Any]]):
@@ -2354,10 +2369,10 @@ async def lingxing_store_rows() -> list[dict[str, Any]]:
             # LingXing MCP shop catalogue can provide the same sid/profile
             # mapping without downgrading product or campaign metrics.
             openapi_error = exc
-            _lingxing_openapi_store_failure_cache = (
-                time.monotonic(),
-                _lingxing_error_summary(openapi_error),
-            )
+            if not isinstance(openapi_error, LingXingOpenAPIStoreCatalogError):
+                # A cached catalogue error already carries its original
+                # classification; rewriting it here would wrap the summary again.
+                _remember_lingxing_openapi_store_failure(openapi_error)
             if not _is_lingxing_store_catalog_fallback_error(exc) or not lingxing_mcp_keys():
                 failure = openapi_error if isinstance(openapi_error, RuntimeError) else RuntimeError(
                     f"LingXing API failed: {openapi_error}"
@@ -2414,7 +2429,7 @@ def _lingxing_store_failure_snapshot() -> dict[str, Any] | None:
 def _lingxing_openapi_store_failure_snapshot() -> dict[str, Any] | None:
     if _lingxing_openapi_store_failure_cache is None:
         return None
-    stored_at, summary = _lingxing_openapi_store_failure_cache
+    stored_at, summary, fallback_eligible = _lingxing_openapi_store_failure_cache
     remaining = max(
         0.0,
         LINGXING_OPENAPI_STORE_FAILURE_CACHE_TTL_SECONDS - (time.monotonic() - stored_at),
@@ -2422,6 +2437,7 @@ def _lingxing_openapi_store_failure_snapshot() -> dict[str, Any] | None:
     return {
         "retry_in_seconds": round(remaining, 1),
         "summary": summary,
+        "fallback_eligible": fallback_eligible,
     }
 
 
@@ -2446,6 +2462,8 @@ def _lingxing_store_source_message() -> dict[str, Any] | None:
 
 
 def _is_lingxing_store_catalog_fallback_error(error: BaseException) -> bool:
+    if isinstance(error, LingXingOpenAPIStoreCatalogError):
+        return error.fallback_eligible
     message = str(error).lower()
     return (
         "app authentication failed" in message
@@ -2455,6 +2473,11 @@ def _is_lingxing_store_catalog_fallback_error(error: BaseException) -> bool:
         or "token已失效" in message
         or "token无效" in message
         or "token不匹配" in message
+        or "请求过于频繁" in message
+        or "操作频繁" in message
+        or "频繁" in message
+        or "too frequent" in message
+        or "rate limit" in message
         or isinstance(error, httpx.TransportError)
     )
 
@@ -2491,9 +2514,9 @@ async def _lingxing_openapi_store_rows() -> dict[str, Any]:
     global _lingxing_openapi_store_failure_cache
     failure = _lingxing_openapi_store_failure_snapshot()
     if failure is not None:
-        raise RuntimeError(
-            "LingXing OpenAPI store catalogue failed recently: "
-            f"{failure['summary']} (retry in {failure['retry_in_seconds']}s)"
+        raise LingXingOpenAPIStoreCatalogError(
+            f"{failure['summary']} (retry in {failure['retry_in_seconds']}s)",
+            fallback_eligible=failure["fallback_eligible"],
         )
     last_error: RuntimeError | None = None
     try:
@@ -2510,18 +2533,26 @@ async def _lingxing_openapi_store_rows() -> dict[str, Any]:
                 if attempt < 4:
                     await asyncio.sleep(2 ** attempt)
     except RuntimeError as exc:
-        _lingxing_openapi_store_failure_cache = (
-            time.monotonic(),
-            _lingxing_error_summary(exc),
-        )
+        _remember_lingxing_openapi_store_failure(exc)
         raise
     if last_error:
-        _lingxing_openapi_store_failure_cache = (
-            time.monotonic(),
-            _lingxing_error_summary(last_error),
-        )
+        _remember_lingxing_openapi_store_failure(last_error)
         raise last_error
     return {}
+
+
+def _remember_lingxing_openapi_store_failure(error: RuntimeError) -> None:
+    """Cache the bounded original summary and its fallback classification."""
+
+    global _lingxing_openapi_store_failure_cache
+    summary = _lingxing_error_summary(error)
+    if isinstance(error, LingXingOpenAPIStoreCatalogError):
+        summary = str(error)
+    _lingxing_openapi_store_failure_cache = (
+        time.monotonic(),
+        summary,
+        _is_lingxing_store_catalog_fallback_error(error),
+    )
 
 
 def amazon_sid_accounts(
@@ -4462,8 +4493,11 @@ def lingxing_mcp_keys() -> list[str]:
 
     values = [
         lingxing_mcp_key(),
+        os.environ.get("LINGXING_MCP_KEY2", "").strip(),
         os.environ.get("LINGXING_API_KEY2", "").strip(),
+        os.environ.get("LINGXING_MCP_KEY3", "").strip(),
         os.environ.get("LINGXING_API_KEY3", "").strip(),
+        os.environ.get("LINGXING_MCP_KEY4", "").strip(),
         os.environ.get("LINGXING_API_KEY4", "").strip(),
     ]
     return list(dict.fromkeys(value for value in values if value))

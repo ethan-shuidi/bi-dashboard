@@ -577,6 +577,47 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertEqual(source_after_first["store_catalog_source"], "mcp_fallback")
         self.assertIn("业务数据口径不变", source_after_first["store_catalog_notice"])
 
+    def test_cached_openapi_store_rate_limit_still_falls_back_to_mcp_metadata(self):
+        app_module._lingxing_openapi_store_failure_cache = (
+            time.monotonic(),
+            "LingXing API failed: 操作过于频繁",
+            True,
+        )
+        mcp_rows = [{"sid": 101, "country": "US", "profile_id": "profile-1"}]
+
+        with patch.dict(os.environ, {"LINGXING_MCP_KEY": "test-mcp-key"}), \
+             patch.object(app_module, "lingxing_mcp_shop_rows", new=AsyncMock(return_value=mcp_rows)):
+
+            async def fetch_with_source():
+                rows = await app_module.lingxing_store_rows()
+                return rows, _lingxing_store_source_message()
+
+            rows, source = asyncio.run(fetch_with_source())
+
+        self.assertEqual(rows[0]["_store_source"], "mcp")
+        self.assertEqual(source["store_catalog_source"], "mcp_fallback")
+        self.assertIsNone(app_module._lingxing_store_failure_snapshot())
+
+    def test_cached_openapi_store_error_does_not_wrap_its_summary_repeatedly(self):
+        original_summary = "LingXing API failed: invalid business response"
+        app_module._lingxing_openapi_store_failure_cache = (
+            time.monotonic(),
+            original_summary,
+            False,
+        )
+
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, original_summary):
+                asyncio.run(app_module.lingxing_store_rows())
+            first_summary = app_module._lingxing_openapi_store_failure_snapshot()["summary"]
+            app_module._lingxing_store_failure_cache.clear()
+            with self.assertRaisesRegex(RuntimeError, original_summary):
+                asyncio.run(app_module.lingxing_store_rows())
+            second_summary = app_module._lingxing_openapi_store_failure_snapshot()["summary"]
+
+        self.assertEqual(first_summary, original_summary)
+        self.assertEqual(second_summary, original_summary)
+
     def test_store_catalog_failure_does_not_fallback_on_business_errors(self):
         openapi_error = RuntimeError("LingXing token request failed: invalid business response")
         mcp_mock = AsyncMock(return_value=[{"sid": 101, "country": "US"}])
@@ -621,6 +662,22 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         serialized = json.dumps(result, ensure_ascii=False)
         self.assertNotIn("primary-secret-value", serialized)
         self.assertNotIn("secondary-secret-value", serialized)
+
+    def test_mcp_key_pool_accepts_new_and_legacy_secondary_key_names(self):
+        environment = {
+            "LINGXING_MCP_KEY": "primary-secret-value",
+            "LINGXING_MCP_KEY2": "secondary-secret-value",
+            "LINGXING_API_KEY2": "secondary-secret-value",
+            "LINGXING_MCP_KEY3": "tertiary-secret-value",
+        }
+        with patch.dict(os.environ, environment):
+            result = app_module.status()
+
+        self.assertEqual(result["amazon_mcp_pool"]["configured_channels"], 3)
+        serialized = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn("primary-secret-value", serialized)
+        self.assertNotIn("secondary-secret-value", serialized)
+        self.assertNotIn("tertiary-secret-value", serialized)
 
     def test_store_endpoint_classifies_rate_limit_and_openapi_authorization_failure(self):
         rate_limit = RuntimeError("LingXing MCP request failed: 认证请求过于频繁，请稍后重试")
