@@ -257,7 +257,7 @@ _lingxing_performance_last_call = 0.0
 _lingxing_ad_report_lock = asyncio.Lock()
 _lingxing_ad_report_last_call = 0.0
 _lingxing_store_lock = asyncio.Lock()
-_lingxing_store_failure_cache: dict[str, tuple[float, str]] = {}
+_lingxing_store_failure_cache: dict[str, tuple[float, str, float]] = {}
 _lingxing_openapi_store_failure_cache: tuple[float, str, bool] | None = None
 _lingxing_mcp_metadata_lock = asyncio.Lock()
 _lingxing_mcp_shop_lock = asyncio.Lock()
@@ -507,6 +507,9 @@ AMAZON_ADS_CHART_JOB_RESULT_TTL_SECONDS = 600
 LINGXING_STORE_CACHE_TTL_SECONDS = 900
 LINGXING_STORE_FAILURE_CACHE_TTL_SECONDS = float(
     os.environ.get("LINGXING_STORE_FAILURE_CACHE_TTL_SECONDS", "30")
+)
+LINGXING_STORE_TRANSIENT_FAILURE_CACHE_TTL_SECONDS = float(
+    os.environ.get("LINGXING_STORE_TRANSIENT_FAILURE_CACHE_TTL_SECONDS", "3")
 )
 LINGXING_OPENAPI_STORE_FAILURE_CACHE_TTL_SECONDS = float(
     os.environ.get("LINGXING_OPENAPI_STORE_FAILURE_CACHE_TTL_SECONDS", "60")
@@ -2390,7 +2393,14 @@ async def lingxing_store_rows() -> list[dict[str, Any]]:
                     f"OpenAPI {_lingxing_error_summary(openapi_error)}; "
                     f"MCP {_lingxing_error_summary(mcp_exc)}"
                 )
-                _remember_lingxing_store_failure(_lingxing_error_summary(failure))
+                _remember_lingxing_store_failure(
+                    _lingxing_error_summary(failure),
+                    ttl=(
+                        LINGXING_STORE_TRANSIENT_FAILURE_CACHE_TTL_SECONDS
+                        if _is_lingxing_mcp_retryable_internal_error(mcp_exc)
+                        else None
+                    ),
+                )
                 raise failure from mcp_exc
             _lingxing_store_source.set("mcp_fallback")
             _lingxing_store_failure_cache.clear()
@@ -2403,23 +2413,24 @@ def _cached_lingxing_store_failure() -> RuntimeError | None:
 
     if not _lingxing_store_failure_cache:
         return None
-    stored_at, summary = next(iter(_lingxing_store_failure_cache.items()))[1]
-    if time.monotonic() - stored_at >= LINGXING_STORE_FAILURE_CACHE_TTL_SECONDS:
+    stored_at, summary, ttl = next(iter(_lingxing_store_failure_cache.items()))[1]
+    if time.monotonic() - stored_at >= ttl:
         _lingxing_store_failure_cache.clear()
         return None
     return RuntimeError(f"LingXing store catalogue failed recently: {summary}")
 
 
-def _remember_lingxing_store_failure(summary: str) -> None:
+def _remember_lingxing_store_failure(summary: str, *, ttl: float | None = None) -> None:
+    effective_ttl = LINGXING_STORE_FAILURE_CACHE_TTL_SECONDS if ttl is None else ttl
     _lingxing_store_failure_cache.clear()
-    _lingxing_store_failure_cache["stores"] = (time.monotonic(), summary)
+    _lingxing_store_failure_cache["stores"] = (time.monotonic(), summary, max(0.0, effective_ttl))
 
 
 def _lingxing_store_failure_snapshot() -> dict[str, Any] | None:
     if not _lingxing_store_failure_cache:
         return None
-    stored_at, summary = next(iter(_lingxing_store_failure_cache.items()))[1]
-    remaining = max(0.0, LINGXING_STORE_FAILURE_CACHE_TTL_SECONDS - (time.monotonic() - stored_at))
+    stored_at, summary, ttl = next(iter(_lingxing_store_failure_cache.items()))[1]
+    remaining = max(0.0, ttl - (time.monotonic() - stored_at))
     return {
         "retry_in_seconds": round(remaining, 1),
         "summary": summary,
@@ -4494,11 +4505,8 @@ def lingxing_mcp_keys() -> list[str]:
     values = [
         lingxing_mcp_key(),
         os.environ.get("LINGXING_MCP_KEY2", "").strip(),
-        os.environ.get("LINGXING_API_KEY2", "").strip(),
         os.environ.get("LINGXING_MCP_KEY3", "").strip(),
-        os.environ.get("LINGXING_API_KEY3", "").strip(),
         os.environ.get("LINGXING_MCP_KEY4", "").strip(),
-        os.environ.get("LINGXING_API_KEY4", "").strip(),
     ]
     return list(dict.fromkeys(value for value in values if value))
 
@@ -4671,6 +4679,32 @@ def _is_lingxing_mcp_server_error(error: BaseException) -> bool:
     return isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in (401, 403, 429)
 
 
+def _is_lingxing_mcp_retryable_internal_error(error: BaseException) -> bool:
+    """Recognize upstream server failures reported by an HTTP-200 MCP body.
+
+    LingXing MCP sometimes wraps a transient upstream failure as a successful
+    transport response whose business message is only ``内部错误``.  These are
+    safe to move to another independently configured MCP channel.  Unknown
+    business failures intentionally remain fail-closed and do not match here.
+    """
+
+    if isinstance(error, httpx.HTTPStatusError):
+        return False
+    if isinstance(error, httpx.TransportError):
+        return False
+    message = str(error).strip().lower()
+    return (
+        "lingxing mcp request failed: 内部错误" in message
+        or "lingxing mcp request failed: internal error" in message
+        or "lingxing mcp request failed: server error" in message
+        or "lingxing mcp request failed: service unavailable" in message
+        or "lingxing mcp request failed: upstream error" in message
+        or "lingxing mcp request failed: bad gateway" in message
+        or "lingxing mcp request failed: 服务内部错误" in message
+        or "lingxing mcp request failed: 服务异常" in message
+    )
+
+
 def _is_lingxing_mcp_rate_limit_message(message: Any) -> bool:
     return _is_lingxing_mcp_rate_limit_error(RuntimeError(str(message)))
 
@@ -4699,6 +4733,8 @@ def _lingxing_mcp_error_kind(error: BaseException) -> str:
     if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
         return "invalid_key"
     if _is_lingxing_mcp_server_error(error):
+        return "server_error"
+    if _is_lingxing_mcp_retryable_internal_error(error):
         return "server_error"
     if _is_lingxing_mcp_transport_error(error):
         return "transport"
@@ -4935,11 +4971,17 @@ async def lingxing_mcp_raw(
                             raise
                         continue
                     if not rate_limited:
-                        if _is_lingxing_mcp_transport_error(exc):
+                        retryable_internal = _is_lingxing_mcp_retryable_internal_error(exc)
+                        if _is_lingxing_mcp_transport_error(exc) or retryable_internal:
                             exhausted_keys.add(digest)
                             if len(exhausted_keys) == len(keys):
+                                failure_prefix = (
+                                    "LingXing MCP transient server error"
+                                    if retryable_internal
+                                    else "LingXing MCP transport error"
+                                )
                                 raise RuntimeError(
-                                    "LingXing MCP transport error after "
+                                    f"{failure_prefix} after "
                                     f"{len(keys)} channel(s): {_lingxing_mcp_error_summary(exc)}"
                                 ) from exc
                             continue

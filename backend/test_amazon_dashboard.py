@@ -618,6 +618,37 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertEqual(first_summary, original_summary)
         self.assertEqual(second_summary, original_summary)
 
+    def test_transient_mcp_store_failure_uses_short_negative_cache(self):
+        openapi_error = RuntimeError("LingXing token request failed: app authentication failed")
+        mcp_error = RuntimeError("LingXing MCP request failed: 内部错误")
+        openapi_mock = AsyncMock(side_effect=openapi_error)
+        mcp_mock = AsyncMock(side_effect=mcp_error)
+
+        with patch.dict(os.environ, {"LINGXING_MCP_KEY": "test-mcp-key"}), \
+             patch.object(app_module, "_lingxing_openapi_store_rows", new=openapi_mock), \
+             patch.object(app_module, "lingxing_mcp_shop_rows", new=mcp_mock):
+            with self.assertRaisesRegex(RuntimeError, "内部错误"):
+                asyncio.run(app_module.lingxing_store_rows())
+
+            snapshot = app_module._lingxing_store_failure_snapshot()
+            self.assertIsNotNone(snapshot)
+            self.assertLessEqual(snapshot["retry_in_seconds"], 3.0)
+
+            # A transient upstream failure must not inherit the 30-second
+            # terminal-failure cache.  Backdate only its actual short TTL and
+            # verify the next request retries both LingXing paths.
+            stored_at, summary, ttl = app_module._lingxing_store_failure_cache["stores"]
+            app_module._lingxing_store_failure_cache["stores"] = (
+                stored_at - ttl - 0.01,
+                summary,
+                ttl,
+            )
+            with self.assertRaisesRegex(RuntimeError, "内部错误"):
+                asyncio.run(app_module.lingxing_store_rows())
+
+        self.assertEqual(openapi_mock.await_count, 2)
+        self.assertEqual(mcp_mock.await_count, 2)
+
     def test_store_catalog_failure_does_not_fallback_on_business_errors(self):
         openapi_error = RuntimeError("LingXing token request failed: invalid business response")
         mcp_mock = AsyncMock(return_value=[{"sid": 101, "country": "US"}])
@@ -650,7 +681,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
     def test_status_exposes_key_pool_without_key_material(self):
         environment = {
             "LINGXING_MCP_KEY": "primary-secret-value",
-            "LINGXING_API_KEY2": "secondary-secret-value",
+            "LINGXING_MCP_KEY2": "secondary-secret-value",
         }
         with patch.dict(os.environ, environment):
             result = app_module.status()
@@ -663,12 +694,14 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertNotIn("primary-secret-value", serialized)
         self.assertNotIn("secondary-secret-value", serialized)
 
-    def test_mcp_key_pool_accepts_new_and_legacy_secondary_key_names(self):
+    def test_mcp_key_pool_separates_mcp_and_openapi_key_names(self):
         environment = {
             "LINGXING_MCP_KEY": "primary-secret-value",
             "LINGXING_MCP_KEY2": "secondary-secret-value",
-            "LINGXING_API_KEY2": "secondary-secret-value",
             "LINGXING_MCP_KEY3": "tertiary-secret-value",
+            "LINGXING_API_KEY2": "openapi-secondary-secret-value",
+            "LINGXING_API_KEY3": "openapi-tertiary-secret-value",
+            "LINGXING_API_KEY4": "openapi-quaternary-secret-value",
         }
         with patch.dict(os.environ, environment):
             result = app_module.status()
@@ -678,6 +711,9 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertNotIn("primary-secret-value", serialized)
         self.assertNotIn("secondary-secret-value", serialized)
         self.assertNotIn("tertiary-secret-value", serialized)
+        self.assertNotIn("openapi-secondary-secret-value", serialized)
+        self.assertNotIn("openapi-tertiary-secret-value", serialized)
+        self.assertNotIn("openapi-quaternary-secret-value", serialized)
 
     def test_store_endpoint_classifies_rate_limit_and_openapi_authorization_failure(self):
         rate_limit = RuntimeError("LingXing MCP request failed: 认证请求过于频繁，请稍后重试")
@@ -722,9 +758,9 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
     def test_lingxing_mcp_key_pool_includes_four_independent_keys(self):
         environment = {
             "LINGXING_MCP_KEY": "key-one",
-            "LINGXING_API_KEY2": "key-two",
-            "LINGXING_API_KEY3": "key-three",
-            "LINGXING_API_KEY4": "key-four",
+            "LINGXING_MCP_KEY2": "key-two",
+            "LINGXING_MCP_KEY3": "key-three",
+            "LINGXING_MCP_KEY4": "key-four",
         }
         with patch.dict(os.environ, environment):
             self.assertEqual(lingxing_mcp_keys(), [
@@ -877,7 +913,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         rate_limited = mcp_response({"success": False, "msg": "认证请求过于频繁，请稍后重试"})
         client = AsyncMock()
         client.post.side_effect = [rate_limited, rate_limited]
-        with patch.dict(os.environ, {"LINGXING_MCP_KEY": "test-key", "LINGXING_API_KEY2": ""}), \
+        with patch.dict(os.environ, {"LINGXING_MCP_KEY": "test-key", "LINGXING_MCP_KEY2": ""}), \
              patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0), \
              patch.object(app_module, "LINGXING_MCP_RATE_LIMIT_RETRY_DELAYS_SECONDS", (0.0,)), \
              patch.object(app_module, "LINGXING_MCP_RATE_LIMIT_COOLDOWN_SECONDS", 20.0):
@@ -898,7 +934,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         client.post.side_effect = [httpx.ReadTimeout("upstream read timeout"), success]
         with patch.dict(os.environ, {
             "LINGXING_MCP_KEY": "primary-test-key",
-            "LINGXING_API_KEY2": "secondary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
         }), patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0), \
              patch.object(app_module, "LINGXING_MCP_REQUEST_TIMEOUT_SECONDS", 81.5):
             try:
@@ -921,7 +957,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         client.post.side_effect = [invalid_key, success, success]
         with patch.dict(os.environ, {
             "LINGXING_MCP_KEY": "primary-test-key",
-            "LINGXING_API_KEY2": "secondary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
         }), patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0):
             try:
                 self.assertEqual(asyncio.run(lingxing_mcp_raw("action", {}, client)), {"value": 42})
@@ -945,7 +981,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         client.post.side_effect = [invalid_key, invalid_key]
         with patch.dict(os.environ, {
             "LINGXING_MCP_KEY": "primary-test-key",
-            "LINGXING_API_KEY2": "secondary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
         }), patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0):
             try:
                 with self.assertRaisesRegex(RuntimeError, "MCP Key无效或已失效") as caught:
@@ -966,7 +1002,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         client.post.side_effect = [server_error, success]
         with patch.dict(os.environ, {
             "LINGXING_MCP_KEY": "primary-test-key",
-            "LINGXING_API_KEY2": "secondary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
         }), patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0):
             try:
                 self.assertEqual(asyncio.run(lingxing_mcp_raw("action", {}, client)), {"value": 42})
@@ -976,13 +1012,76 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         used_keys = [call.kwargs["headers"]["X-Mcp-Key"] for call in client.post.call_args_list]
         self.assertEqual(used_keys, ["primary-test-key", "secondary-test-key"])
 
+    def test_mcp_internal_business_error_falls_back_to_next_key(self):
+        internal_error = mcp_response({"success": False, "msg": "内部错误"})
+        success = mcp_response({"success": True, "data": {"value": 42}})
+        client = AsyncMock()
+        client.post.side_effect = [internal_error, success]
+        with patch.dict(os.environ, {
+            "LINGXING_MCP_KEY": "primary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
+        }), patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0):
+            try:
+                self.assertEqual(asyncio.run(lingxing_mcp_raw("action", {}, client)), {"value": 42})
+                states = list(app_module._lingxing_mcp_key_states.values())
+                self.assertEqual(states[0]["last_error_kind"], "server_error")
+                self.assertEqual(states[0]["cooldown_until"], 0.0)
+                self.assertEqual(states[0]["invalid_until"], 0.0)
+            finally:
+                reset_mcp_test_state()
+
+        used_keys = [call.kwargs["headers"]["X-Mcp-Key"] for call in client.post.call_args_list]
+        self.assertEqual(used_keys, ["primary-test-key", "secondary-test-key"])
+
+    def test_mcp_internal_business_error_tries_every_key_before_failing(self):
+        internal_error = mcp_response({"success": False, "msg": "内部错误"})
+        client = AsyncMock()
+        client.post.side_effect = [internal_error] * 3
+        with patch.dict(os.environ, {
+            "LINGXING_MCP_KEY": "primary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
+            "LINGXING_MCP_KEY3": "tertiary-test-key",
+        }), patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0):
+            try:
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"LingXing MCP transient server error after 3 channel\(s\)",
+                ) as caught:
+                    asyncio.run(lingxing_mcp_raw("action", {}, client))
+                self.assertNotIn("primary-test-key", str(caught.exception))
+                self.assertNotIn("secondary-test-key", str(caught.exception))
+                self.assertNotIn("tertiary-test-key", str(caught.exception))
+            finally:
+                reset_mcp_test_state()
+
+        self.assertEqual(client.post.call_count, 3)
+
+    def test_mcp_unknown_business_error_does_not_fall_blindly_to_next_key(self):
+        business_error = mcp_response({"success": False, "msg": "invalid business response"})
+        success = mcp_response({"success": True, "data": {"value": 42}})
+        client = AsyncMock()
+        client.post.side_effect = [business_error, success]
+        with patch.dict(os.environ, {
+            "LINGXING_MCP_KEY": "primary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
+        }), patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0):
+            try:
+                with self.assertRaisesRegex(RuntimeError, "invalid business response"):
+                    asyncio.run(lingxing_mcp_raw("action", {}, client))
+            finally:
+                reset_mcp_test_state()
+
+        self.assertEqual(client.post.call_count, 1)
+        used_keys = [call.kwargs["headers"]["X-Mcp-Key"] for call in client.post.call_args_list]
+        self.assertEqual(used_keys, ["primary-test-key"])
+
     def test_mcp_transport_error_after_all_channels_has_safe_summary(self):
         client = AsyncMock()
         client.post.side_effect = [httpx.ReadTimeout("upstream read timeout")] * 3
         with patch.dict(os.environ, {
             "LINGXING_MCP_KEY": "primary-test-key",
-            "LINGXING_API_KEY2": "secondary-test-key",
-            "LINGXING_API_KEY3": "tertiary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
+            "LINGXING_MCP_KEY3": "tertiary-test-key",
         }), patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0):
             try:
                 with self.assertRaisesRegex(
@@ -1005,7 +1104,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         client.post.side_effect = [rate_limited, success, success]
         with patch.dict(os.environ, {
             "LINGXING_MCP_KEY": "primary-test-key",
-            "LINGXING_API_KEY2": "secondary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
         }), patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0), \
              patch.object(app_module, "LINGXING_MCP_RATE_LIMIT_COOLDOWN_SECONDS", 20.0):
             try:
@@ -1028,8 +1127,8 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         ]
         environment = {
             "LINGXING_MCP_KEY": "primary-test-key",
-            "LINGXING_API_KEY2": "secondary-test-key",
-            "LINGXING_API_KEY3": "tertiary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
+            "LINGXING_MCP_KEY3": "tertiary-test-key",
         }
         with patch.dict(os.environ, environment), \
              patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0), \
@@ -1071,8 +1170,8 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
 
         environment = {
             "LINGXING_MCP_KEY": "primary-test-key",
-            "LINGXING_API_KEY2": "secondary-test-key",
-            "LINGXING_API_KEY3": "tertiary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
+            "LINGXING_MCP_KEY3": "tertiary-test-key",
         }
         with patch.dict(os.environ, environment), \
              patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0):
@@ -1188,7 +1287,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         client.post.side_effect = [rate_limited, rate_limited]
         with patch.dict(os.environ, {
             "LINGXING_MCP_KEY": "primary-test-key",
-            "LINGXING_API_KEY2": "secondary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
         }), patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0), \
              patch.object(app_module, "LINGXING_MCP_RATE_LIMIT_COOLDOWN_SECONDS", 20.0):
             try:
