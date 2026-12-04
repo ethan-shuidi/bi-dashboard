@@ -108,7 +108,7 @@
 
 .amazon-table tr.period-total td{background:#e3edfb!important;color:#123f7a;font-weight:800;border-top:1px solid #c3d6ee}.amazon-table tr.period-total td.period-cell,.amazon-table tr.period-total td.series-cell{background:#e3edfb!important}
 .amazon-table tr.site-total td{background:#e8f2ff!important;color:#123f7a;font-weight:800;border-top:1px solid #c6d9f0}.amazon-table tr.site-total td.period-cell,.amazon-table tr.site-total td.series-cell{background:#e8f2ff!important}
-.amazon-table tr.range-total td{background:#d9e9fc!important;color:#0f3f78;border-top:2px solid #a7c8ee}.amazon-table tr.range-total td.period-cell,.amazon-table tr.range-total td.site-cell,.amazon-table tr.range-total td.series-cell{background:#d9e9fc!important}
+.amazon-table tr.range-total td{background:#fff!important;color:#1f2937;border-top:2px solid #1f3a5f;border-bottom:3px double #1f3a5f}.amazon-table tr.range-total td.period-cell,.amazon-table tr.range-total td.site-cell,.amazon-table tr.range-total td.series-cell{background:#fff!important}
 
 /* Final width overrides (must remain after the base table rules). */
 .amazon-table th:nth-child(2),.amazon-table td:nth-child(2),.amazon-table td.series-cell{width:165px!important;min-width:165px!important;max-width:165px!important}
@@ -459,3 +459,119 @@
 .dashboard-sidebar{left:0}
 @media(max-width:1100px){.workspace{--dashboard-sidebar-sticky-width:195px}}
 @media(max-width:760px){.workspace{--dashboard-sidebar-sticky-width:63px}.dashboard-sidebar{top:64px;height:calc(100vh - 64px)}}
+
+/* =====================================================================
+   看板表格统一去蓝底：白底 + 近黑字 + 用线分层
+   只作用于各板块的表格（表头 / 固定列 / 分组行 / 小计 / 合计 / 正文），
+   不影响筛选区、按钮、导航。层级完全靠线来区分：
+     分组行上方 #e5e7eb → 小计上方 #9ca3af → 总计上方 #1f3a5f + 下方双线
+   原有蓝色系规则在前，本块在后；同优先级的 !important 规则由后者覆盖。
+   ===================================================================== */
+
+/* ---------- Amazon-广告数据 · 系列与产品汇总 ---------- */
+.amazon-table th,
+.amazon-table th:first-child,
+.amazon-table th:nth-child(2),
+.amazon-table th.period-header,
+.amazon-table th.site-header,
+.amazon-table th.series-header {
+  background: #fff !important;
+  color: #374151 !important;
+  border-bottom: 1px solid #d1d5db !important;
+}
+.amazon-table td { color: #1f2937 !important; }
+.amazon-table td.period-cell,
+.amazon-table td.site-cell,
+.amazon-table td.series-cell {
+  background: #fff !important;
+  color: #1f2937 !important;
+}
+.amazon-table td.period-blank { color: transparent !important; }
+/* 系列分组行：白底 + 上方细线 */
+.amazon-table tr.group td,
+.amazon-table tr.group td:nth-child(1),
+.amazon-table tr.group td:nth-child(2),
+.amazon-table tr.group td.period-cell,
+.amazon-table tr.group td.site-cell,
+.amazon-table tr.group td.series-cell {
+  background: #fff !important;
+  color: #1f2937 !important;
+  border-top: 1px solid #e5e7eb !important;
+}
+.amazon-table tbody tr:first-child td { border-top: 0 !important; }
+/* 周期小计 / 站点汇总：白底 + 上方中灰线 */
+.amazon-table tr.period-total td,
+.amazon-table tr.period-total td.period-cell,
+.amazon-table tr.period-total td.site-cell,
+.amazon-table tr.period-total td.series-cell,
+.amazon-table tr.site-total td,
+.amazon-table tr.site-total td.period-cell,
+.amazon-table tr.site-total td.site-cell,
+.amazon-table tr.site-total td.series-cell {
+  background: #fff !important;
+  color: #1f2937 !important;
+  border-top: 1px solid #9ca3af !important;
+  border-bottom: 1px solid #e5e7eb !important;
+}
+/* 区间总计（全部站点汇总 / 上述日期汇总）：白底 + 上方深线 + 下方双线，见上方 range-total 规则 */
+
+/* ---------- Amazon-广告数据 · 广告策略看板 ---------- */
+.strategy-table th {
+  background: #fff !important;
+  color: #374151 !important;
+  border-bottom: 1px solid #d1d5db !important;
+}
+.strategy-table thead th { box-shadow: 0 1px 0 #d1d5db !important; }
+.strategy-table td { color: #1f2937 !important; }
+.strategy-group-row td {
+  background: #fff !important;
+  color: #1f2937 !important;
+  border-top: 1px solid #e5e7eb !important;
+}
+.strategy-table tbody tr:first-child td { border-top: 0 !important; }
+.strategy-summary-row td {
+  background: #fff !important;
+  color: #1f2937 !important;
+  border-top: 2px solid #1f3a5f !important;
+  border-bottom: 3px double #1f3a5f !important;
+}
+.strategy-name-column small { color: #6b7280 !important; }
+
+/* ---------- Amazon-销售数据 · 周/月度目标完成度 ---------- */
+.sales-target-table thead th {
+  background: #fff !important;
+  color: #374151 !important;
+  border-bottom: 1px solid #d1d5db !important;
+}
+.sales-target-table td,
+.sales-target-table tbody th { color: #1f2937 !important; }
+.sales-target-table tbody tr:hover { background: #f9fafb !important; }
+.sales-target-table input { color: #1f2937 !important; }
+
+/* ---------- Amazon-ABA排名 ---------- */
+.keyword-dashboard thead tr:nth-child(1) th { background: #fff !important; color: #374151 !important; }
+.keyword-dashboard thead tr:nth-child(2) th { background: #f9fafb !important; color: #4b5563 !important; }
+.keyword-dashboard thead th.trend { background: #fff !important; }
+.keyword-dashboard thead th.week-group { background: #f3f4f6 !important; }
+.keyword-dashboard thead th.week-group.alt { background: #fafafa !important; }
+.keyword-dashboard td.trend { background: #fff !important; }
+.keyword-dashboard tbody td { color: #1f2937 !important; }
+/* 涨跌红绿字保留 */
+.keyword-dashboard tbody td.metric.up { color: #c62838 !important; }
+.keyword-dashboard tbody td.metric.down { color: #16845b !important; }
+.keyword-dashboard tbody tr:hover td.category-cell,
+.keyword-dashboard tbody tr:hover th[scope=row] { background: #f9fafb !important; }
+.keyword-dashboard .keyword input,
+.keyword-dashboard .category-select,
+.keyword-dashboard tbody th[scope="row"] input { color: #1f2937 !important; }
+.keyword-dashboard .table-footer { background: #fff !important; }
+
+/* ---------- 数据源 ---------- */
+.data-source-table th {
+  background: #fff !important;
+  color: #374151 !important;
+  border-bottom: 1px solid #d1d5db !important;
+}
+.data-source-table td { color: #1f2937 !important; }
+.data-source-table tbody td[colspan="5"] { color: #6b7280 !important; }
+.data-source-table input { color: #1f2937 !important; }

@@ -576,16 +576,19 @@ const displayRows = computed(() => {
     }
     result.push(...periodRows.filter((row) => rowHasMetricData(row.metrics)))
   }
-  if (comparison.value === "日") {
+  // 按站点汇总且出现多个站点时，底部补一行跨站点的总体汇总；日维度沿用“上述日期汇总”。
+  const siteTotalSites = new Set(result.filter((row) => row.type === "site-total").map((row) => row.site))
+  const showSiteRangeTotal = showSiteSummary.value && comparison.value !== "日" && siteTotalSites.size > 1
+  if (comparison.value === "日" || showSiteRangeTotal) {
     const previousRangeDetails = [...previousDetailsByIndex.values()].flat()
     const rangeMetrics = aggregate(rangeDetails)
     if (rowHasMetricData(rangeMetrics)) {
       result.push({
         type: "range-total",
-        key: "selected-days|total",
+        key: showSiteRangeTotal ? "selected-periods|sites|total" : "selected-days|total",
         period: "",
         site: "",
-        series: "上述日期汇总",
+        series: showSiteRangeTotal ? "全部站点汇总" : "上述日期汇总",
         metrics: rangeMetrics,
         previousMetrics: showComparison.value ? aggregate(previousRangeDetails) : null,
       })
