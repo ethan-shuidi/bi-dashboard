@@ -806,7 +806,9 @@ function startTableResize(event) {
   const startY = event.clientY
   const startHeight = tableHeight.value || Math.max(280, wrap?.getBoundingClientRect().height || 520)
   const move = (moveEvent) => {
-    tableHeight.value = Math.max(220, Math.min(window.innerHeight - 180, Math.round(startHeight + moveEvent.clientY - startY)))
+    // 上限按两倍窗口高度：多站点 + 环比 + 站点汇总时十几行也能一屏放下，超出窗口的部分靠页面滚动
+    const maxHeight = Math.max(window.innerHeight - 80, window.innerHeight * 2)
+    tableHeight.value = Math.max(220, Math.min(maxHeight, Math.round(startHeight + moveEvent.clientY - startY)))
   }
   const stop = () => {
     window.removeEventListener("pointermove", move)
