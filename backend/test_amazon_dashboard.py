@@ -3364,6 +3364,36 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertEqual(periods[1][0], "2026-09")
 
 
+    def test_custom_period_is_the_whole_selected_range(self):
+        # A custom range is one period so every store is queried once and the
+        # table aggregates by series over exactly the selected dates.
+        periods = amazon_periods(date(2026, 8, 3), date(2026, 8, 14), "自定义")
+        self.assertEqual(
+            periods,
+            [("2026-08-03~2026-08-14", date(2026, 8, 3), date(2026, 8, 14))],
+        )
+
+    def test_dashboard_accepts_custom_range_and_passes_exact_dates_upstream(self):
+        periodic = AsyncMock(return_value={"rows": [], "data_quality": {}})
+        environment = {
+            "LINGXING_MCP_KEY": "test-mcp-key",
+            "LINGXING_SIDS_JSON": json.dumps({"美国": {"sid": 101}}, ensure_ascii=False),
+        }
+        with patch.dict(os.environ, environment), \
+             patch("app.amazon_data_source_mapping_snapshot", new=dict), \
+             patch("app.amazon_dashboard_periodic", new=periodic), TestClient(
+                 app_module.app, raise_server_exceptions=False,
+             ) as client:
+            response = client.get(
+                "/api/amazon/dashboard"
+                "?comparison=%E8%87%AA%E5%AE%9A%E4%B9%89&start_date=2026-10-03&end_date=2026-10-11"
+                "&site=%E7%BE%8E%E5%9B%BD"
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"rows": [], "data_quality": {}})
+        self.assertEqual(periodic.call_args.args[:3], ("自定义", date(2026, 10, 3), date(2026, 10, 11)))
+
     def test_new_ad_order_share_field_is_preserved(self):
         self.assertIn("ad_order_share", amazon_empty_row("series"))
         self.assertIn("ad_order_share", AMAZON_METRIC_SOURCES["calculated"])

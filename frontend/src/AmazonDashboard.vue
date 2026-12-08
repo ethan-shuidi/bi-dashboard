@@ -572,7 +572,7 @@ const displayRows = computed(() => {
     if (showPeriodTotals.value) {
       const periodIndex = periodIndexByLabel.get(period)
       const previousPeriodRows = previousDetailsByIndex.get(periodIndex) || []
-      periodRows.push({ type: "period-total", key: `${period}|total`, period, site: "", series: `${comparison.value}汇总`, metrics: aggregate(periodDetails), previousMetrics: showComparison.value ? aggregate(previousPeriodRows) : null })
+      periodRows.push({ type: "period-total", key: `${period}|total`, period, site: "", series: comparison.value === "自定义" ? "所选区间汇总" : `${comparison.value}汇总`, metrics: aggregate(periodDetails), previousMetrics: showComparison.value ? aggregate(previousPeriodRows) : null })
     }
     result.push(...periodRows.filter((row) => rowHasMetricData(row.metrics)))
   }
@@ -894,7 +894,11 @@ async function fetchDashboardData(rangeStart, rangeEnd, forceRefresh = false) {
   const raw = await response.text()
   let data = {}
   try { data = raw ? JSON.parse(raw) : {} } catch { throw new Error(raw || `HTTP ${response.status}`) }
-  if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`)
+  if (!response.ok) {
+    // FastAPI validation errors arrive as an array of {loc, msg}; surface the messages instead of "[object Object]".
+    const detail = Array.isArray(data.detail) ? data.detail.map((item) => item?.msg || JSON.stringify(item)).join("；") : data.detail
+    throw new Error(detail || `HTTP ${response.status}`)
+  }
   return data
 }
 
@@ -1011,7 +1015,7 @@ onBeforeUnmount(() => {
     <section class="amazon-data-module" aria-label="产品经营数据模块">
     <section class="amazon-filter-bar">
       <div class="amazon-filter-group amazon-filter-primary" aria-label="数据筛选">
-        <label><span>汇总周期</span><el-select v-model="comparison" @change="handleComparisonChange"><el-option label="日" value="日"/><el-option label="周" value="周"/><el-option label="月" value="月"/></el-select></label>
+        <label><span>汇总周期</span><el-select v-model="comparison" @change="handleComparisonChange"><el-option label="日" value="日"/><el-option label="周" value="周"/><el-option label="月" value="月"/><el-option label="自定义" value="自定义"/></el-select></label>
         <label><span>快速选择</span><el-select v-model="quickDatePreset" placeholder="请选择" @change="selectQuickDate"><el-option v-for="item in quickDateOptions" :key="item.key" :label="item.label" :value="item.key"/></el-select></label>
         <label><span>开始日期</span><el-date-picker v-model="startDate" type="date" value-format="YYYY-MM-DD" format="YYYY/MM/DD" :clearable="false" :disabled-date="(date) => dateDisabled(date, 'start')" @change="handleDateChange"/></label>
         <label><span>结束日期</span><el-date-picker v-model="endDate" type="date" value-format="YYYY-MM-DD" format="YYYY/MM/DD" :clearable="false" :disabled-date="(date) => dateDisabled(date, 'end')" @change="handleDateChange"/></label>

@@ -3614,6 +3614,10 @@ def amazon_empty_row(series: str, product: str | None = None) -> dict[str, Any]:
 
 def amazon_periods(start_date: date, end_date: date, comparison: str) -> list[tuple[str, date, date]]:
     periods: list[tuple[str, date, date]] = []
+    if comparison == "自定义":
+        # The whole selected range is one period, so each store is queried once
+        # and the dashboard aggregates by series over exactly these dates.
+        return [(f"{start_date.isoformat()}~{end_date.isoformat()}", start_date, end_date)]
     if comparison == "日":
         cursor = start_date
         while cursor <= end_date:
@@ -7478,7 +7482,7 @@ def save_operation_plan(
 
 @app.get("/api/amazon/dashboard")
 async def amazon_dashboard(
-    comparison: str = Query(default="周", pattern="^(日|周|月)$"),
+    comparison: str = Query(default="周", pattern="^(日|周|月|自定义)$"),
     start_date: date | None = Query(default=None),
     end_date: date | None = Query(default=None),
     site: list[str] = Query(default=[]),
@@ -7510,7 +7514,7 @@ async def amazon_dashboard(
     if start_date is None:
         if comparison == "日":
             start_date = end_date = today
-        elif comparison == "周":
+        elif comparison in ("周", "自定义"):
             end_date = today - timedelta(days=(today.weekday() + 1) % 7)
             start_date = end_date - timedelta(days=6)
         else:
