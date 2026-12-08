@@ -2485,6 +2485,122 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertEqual(stored.row_count, 0)
         self.assertGreaterEqual(stored.fetched_at, first_fetched_at)
 
+    def test_periodic_fetch_reuses_raw_payload_across_series_filters(self):
+        asin = next(iter(ASIN_MAPPING["US"]))
+        product = ASIN_MAPPING["US"][asin]
+        series = amazon_series(product)
+        # A fully typed row: only complete SP/SB/SBV/SD payloads are cached.
+        performance = [{
+            "asin": asin, "volume": 1, "net_amount": 10, "spend": 2, "ad_sales_amount": 4, "clicks": 4226,
+            "ad_impressions_sp": 100, "shared_ad_impressions_sb": 20, "shared_ad_impressions_sbv": 10, "ad_impressions_sd": 5,
+            "ad_clicks_sp": 3239, "ad_clicks_sb": 417, "ad_clicks_sbv": 100, "ad_clicks_sd": 470,
+            "ads_sp_sales_volume_quantity": 30, "shared_ads_sb_sales_volume_quantity": 4,
+            "shared_ads_sbv_sales_volume_quantity": 1, "ads_sd_sales_volume_quantity": 2,
+            "ad_order_quantity_sp": 29, "shared_ad_order_quantity_sb": 4,
+            "shared_ad_order_quantity_sbv": 1, "ad_order_quantity_sd": 2,
+        }]
+        calls: list[tuple[Any, ...]] = []
+        original_cache = dict(_amazon_cache)
+        _amazon_cache.clear()
+        try:
+            async def fake_product_performance(*args):
+                calls.append((args[0], args[1], args[2]))
+                _record_performance_quality(args[8], "mcp", True, None, performance)
+                return performance
+
+            async def run(selected_series):
+                with patch("app.fetch_product_performance", new=fake_product_performance):
+                    return await amazon_dashboard_periodic(
+                        "日", date(2026, 9, 4), date(2026, 9, 4), "美国",
+                        selected_series, {product}, {"US": {"sid": 1}},
+                    )
+
+            first = asyncio.run(run({series}))
+            second = asyncio.run(run(set(AMAZON_SERIES)))
+            third = asyncio.run(run({series}))
+        finally:
+            _amazon_cache.clear()
+            _amazon_cache.update(original_cache)
+
+        # The series filter only changes frontend grouping, so the identical
+        # store-period payload must not be fetched from LingXing again.
+        self.assertEqual(calls, [(1, date(2026, 9, 4), date(2026, 9, 4))])
+        self.assertEqual(second["rows"][0]["ad_cost"], first["rows"][0]["ad_cost"])
+        self.assertEqual(third["rows"][0]["ad_cost"], first["rows"][0]["ad_cost"])
+        self.assertTrue(second["data_quality"]["complete"])
+
+    def test_completed_periods_are_frozen_for_every_comparison_mode(self):
+        database = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(database, tables=[AmazonAdsChartWeeklyHistory.__table__])
+        history_db = sessionmaker(bind=database, expire_on_commit=False)
+        calls: list[tuple[date, date]] = []
+
+        async def fake_product_performance(*args):
+            calls.append((args[1], args[2]))
+            _record_performance_quality(args[8], "mcp", True, None, [])
+            return []
+
+        def call(comparison, start, end, force_refresh=False):
+            return amazon_dashboard_periodic(
+                comparison, start, end, "美国",
+                set(AMAZON_SERIES), set(AMAZON_PRODUCTS), {"US": {"sid": 101}},
+                force_refresh=force_refresh,
+                history_cutoff=date(2026, 10, 1),
+            )
+
+        original_cache = dict(_amazon_cache)
+        _amazon_cache.clear()
+        try:
+            with patch("app.fetch_product_performance", new=fake_product_performance), \
+                 patch("app.session_factory", new=lambda: history_db):
+                asyncio.run(call("日", date(2026, 9, 4), date(2026, 9, 5)))
+                _amazon_cache.clear()
+                asyncio.run(call("自定义", date(2026, 9, 4), date(2026, 9, 5)))
+                _amazon_cache.clear()
+                frozen = asyncio.run(call("日", date(2026, 9, 4), date(2026, 9, 5)))
+                asyncio.run(call("日", date(2026, 9, 4), date(2026, 9, 5), force_refresh=True))
+        finally:
+            _amazon_cache.clear()
+            _amazon_cache.update(original_cache)
+
+        self.assertTrue(frozen["data_quality"]["complete"])
+        # Two frozen days, one frozen custom range, then the daily view reads
+        # its frozen days without LingXing until an explicit refresh.
+        self.assertEqual(calls, [
+            (date(2026, 9, 4), date(2026, 9, 4)),
+            (date(2026, 9, 5), date(2026, 9, 5)),
+            (date(2026, 9, 4), date(2026, 9, 5)),
+            (date(2026, 9, 4), date(2026, 9, 4)),
+            (date(2026, 9, 5), date(2026, 9, 5)),
+        ])
+        with history_db() as db:
+            self.assertEqual(db.query(AmazonAdsChartWeeklyHistory).count(), 3)
+
+    def test_dashboard_route_freezes_completed_periods_like_the_ads_chart(self):
+        periodic = AsyncMock(return_value={"rows": [], "data_quality": {}})
+        environment = {
+            "LINGXING_MCP_KEY": "test-mcp-key",
+            "LINGXING_SIDS_JSON": json.dumps({"美国": {"sid": 101}}, ensure_ascii=False),
+        }
+        with patch.dict(os.environ, environment), \
+             patch("app.amazon_data_source_mapping_snapshot", new=dict), \
+             patch("app.amazon_dashboard_periodic", new=periodic), TestClient(
+                 app_module.app, raise_server_exceptions=False,
+             ) as client:
+            response = client.get(
+                "/api/amazon/dashboard"
+                "?comparison=%E5%91%A8&start_date=2026-09-14&end_date=2026-09-20&site=%E7%BE%8E%E5%9B%BD"
+            )
+
+        self.assertEqual(response.status_code, 200)
+        cutoff = periodic.call_args.kwargs["history_cutoff"]
+        self.assertIsInstance(cutoff, date)
+        self.assertLessEqual(cutoff, date.today() - timedelta(days=app_module.AMAZON_HISTORY_FREEZE_DAYS))
+
     def test_ads_chart_recent_weeks_and_other_calls_do_not_write_history(self):
         database = create_engine(
             "sqlite://",

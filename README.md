@@ -12,6 +12,7 @@ Amazon 运营数据看板项目，已与 Shopify 数据看板拆分。项目包�
 ## Amazon 看板能力
 
 - 按日、周、月自然周期或自定义日期区间查询并展示数据；自定义区间整体作为一个周期，按系列在该区间内汇总。
+- 产品表现上游数据按“店铺 + 周期起止 + ASIN 范围 + 币种”缓存并跨看板共享：切换系列、切换环比不会重复请求领星；结束超过 14 天的周期持久化冻结，再次打开直接读取，只有点击刷新才重新抓取。
 - 支持站点、系列、产品和日期范围筛选。
 - 产品归类以站点 + ASIN 映射为准。
 - 日本站会合并 `Comu-JP` 和 `Comulytic-JP` 两个店铺的数据。
@@ -37,6 +38,8 @@ Shopify 看板已经拆分为独立项目，由单独的仓库和 IdeaDock 项�
 
 - `LINGXING_APP_ID`
 - `LINGXING_APP_SECRET`
+
+领星 MCP Key 池按顺序读取 `LINGXING_MCP_KEY`、`LINGXING_MCP_KEY2`、`LINGXING_MCP_KEY3`、`LINGXING_MCP_KEY4`（每个 Key 之间至少间隔 3 秒，有效 Key 越多吞吐越高）。`LINGXING_API_KEY2/3` 不是 MCP Key，不会被读取；OpenAPI 凭据只使用上面的 App ID / App Secret。
 
 其他可选变量：
 

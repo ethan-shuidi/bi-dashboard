@@ -335,6 +335,9 @@ class ModuleScopedCache(dict[tuple[str, tuple[Any, ...]], tuple[float, Any]]):
         "amazon-usd-fx",
         "lingxing-stores",
         "lingxing-mcp-ad-shops",
+        # Raw product-performance payloads are identical for every dashboard
+        # that asks for the same store, dates, ASIN scope and currency.
+        "amazon-performance-raw",
     }
 
     @staticmethod
@@ -502,6 +505,9 @@ KEYWORD_FETCH_WEEK_CHUNK = 5
 KEYWORD_UNAVAILABLE_WEEK_TTL_SECONDS = 6 * 60 * 60
 KEYWORD_DASHBOARD_FETCH_LOCK_NAME = "bi_dashboard_keyword_fetch"
 AMAZON_CACHE_TTL_SECONDS = 600
+# Periods that ended more than this many days ago are frozen in the history
+# store; only an explicit refresh asks LingXing for them again.
+AMAZON_HISTORY_FREEZE_DAYS = 14
 AMAZON_ADS_CHART_BACKGROUND_REQUEST_THRESHOLD = 12
 AMAZON_ADS_CHART_JOB_RESULT_TTL_SECONDS = 600
 LINGXING_STORE_CACHE_TTL_SECONDS = 900
@@ -935,10 +941,11 @@ class AmazonDataSourceMapping(Base):
 
 
 class AmazonAdsChartWeeklyHistory(Base):
-    """Frozen product-performance results used only by the weekly ads charts.
+    """Frozen product-performance results for completed dashboard periods.
 
-    Rows older than the ads-chart cutoff are immutable unless the chart's own
-    refresh button explicitly asks LingXing for a replacement payload.
+    The weekly ads charts and the series summary board freeze periods that
+    ended before their cutoff. A frozen payload is immutable unless a refresh
+    explicitly asks LingXing for a replacement.
     """
 
     __tablename__ = "amazon_ads_chart_weekly_history"
@@ -3980,6 +3987,30 @@ def amazon_ads_chart_history_cache_key(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def amazon_performance_raw_cache_key(
+    sid: int | str,
+    period_start: date,
+    period_end: date,
+    asin_filter: list[str] | None,
+    currency_code: str | None,
+) -> tuple[Any, ...]:
+    """Key for one store-period product-performance payload.
+
+    The upstream request depends only on the store, dates, ASIN scope and
+    currency. Series selection, comparison mode and the requesting dashboard
+    must not fragment this cache, because they do not change the request.
+    """
+
+    return (
+        "amazon-performance-raw",
+        str(sid),
+        period_start.isoformat(),
+        period_end.isoformat(),
+        None if asin_filter is None else tuple(sorted(str(asin).upper() for asin in asin_filter)),
+        str(currency_code or "").upper(),
+    )
+
+
 def amazon_ads_chart_history_read(cache_key: str) -> list[dict[str, Any]] | None:
     """Return one frozen raw weekly payload, or None when it is not stored."""
 
@@ -4137,11 +4168,24 @@ async def _amazon_dashboard_periodic_fetch(
                 sid_value = account["sid"]
                 performance_rows = []
                 try:
-                    async def fetch_history_period(
-                        cache_key: str,
+                    async def fetch_period_upstream(
                         period_start: date,
                         period_end: date,
-                    ) -> list[dict[str, Any]]:
+                    ) -> tuple[list[dict[str, Any]], bool]:
+                        """Return one store-period payload and whether it is complete.
+
+                        The raw payload is cached under the store/dates/ASIN/currency
+                        key, so a series-filter change, a comparison toggle or
+                        another dashboard reuses it instead of spending another
+                        rate-limited LingXing call. Only complete payloads are cached.
+                        """
+                        raw_cache_key = amazon_performance_raw_cache_key(
+                            sid_value, period_start, period_end, asin_filter, query_currency,
+                        )
+                        cached = None if force_refresh else _amazon_cache.get(raw_cache_key)
+                        if cached is not None and time.monotonic() - cached[0] < AMAZON_CACHE_TTL_SECONDS:
+                            _record_performance_quality(performance_quality, "mcp", True, None, cached[1])
+                            return copy.deepcopy(cached[1]), True
                         local_quality: dict[str, Any] = {}
                         if asin_filter == []:
                             # This is a deliberate empty ASIN scope, not an upstream
@@ -4155,26 +4199,21 @@ async def _amazon_dashboard_periodic_fetch(
                                 client, semaphore, asin_filter, query_currency, local_quality,
                             )
                         merge_performance_quality(performance_quality, local_quality)
-                        if _performance_data_quality(local_quality).get("complete"):
-                            amazon_ads_chart_history_write(
-                                cache_key,
-                                site_code=site_code,
-                                sid=sid_value,
-                                week_start=period_start,
-                                week_end=period_end,
-                                currency=query_currency or "",
-                                rows=copy.deepcopy(rows),
-                            )
-                        return rows
+                        complete = bool(_performance_data_quality(local_quality).get("complete"))
+                        if complete:
+                            _amazon_cache[raw_cache_key] = (time.monotonic(), copy.deepcopy(rows))
+                        return rows, complete
 
                     # The product-performance endpoint has a token bucket of 1.
                     # Query each natural dashboard period separately so every
                     # day/week/month receives the metrics belonging to it.
                     for period_label, period_start, period_end in periods:
                         history_key: str | None = None
+                        # Periods that ended before the cutoff are frozen in the
+                        # history store in every comparison mode; only an explicit
+                        # refresh asks LingXing for them again.
                         should_persist_history = bool(
                             history_cutoff is not None
-                            and comparison == "周"
                             and period_end <= history_cutoff
                         )
                         if should_persist_history:
@@ -4187,6 +4226,7 @@ async def _amazon_dashboard_periodic_fetch(
                                 query_currency,
                                 mapping_fingerprint,
                             )
+                        period_rows: list[dict[str, Any]] | None = None
                         if history_key is not None and not force_refresh:
                             cached_history = amazon_ads_chart_history_read(history_key)
                             if cached_history is not None:
@@ -4197,18 +4237,24 @@ async def _amazon_dashboard_periodic_fetch(
                                     None,
                                     cached_history,
                                 )
-                                period_rows = cached_history
-                            else:
-                                period_rows = await fetch_history_period(
+                                # Warm the short-lived raw cache so an expired entry
+                                # cannot trigger a redundant upstream call.
+                                _amazon_cache[amazon_performance_raw_cache_key(
+                                    sid_value, period_start, period_end, asin_filter, query_currency,
+                                )] = (time.monotonic(), copy.deepcopy(cached_history))
+                                period_rows = copy.deepcopy(cached_history)
+                        if period_rows is None:
+                            period_rows, complete = await fetch_period_upstream(period_start, period_end)
+                            if history_key is not None and complete:
+                                amazon_ads_chart_history_write(
                                     history_key,
-                                    period_start,
-                                    period_end,
+                                    site_code=site_code,
+                                    sid=sid_value,
+                                    week_start=period_start,
+                                    week_end=period_end,
+                                    currency=query_currency or "",
+                                    rows=copy.deepcopy(period_rows),
                                 )
-                        else:
-                            period_rows = await fetch_product_performance(
-                                int(sid_value), period_start, period_end, comparison,
-                                client, semaphore, asin_filter, query_currency, performance_quality,
-                            )
                         for period_row in period_rows:
                             if isinstance(period_row, dict):
                                 tagged = dict(period_row)
@@ -7235,7 +7281,7 @@ async def amazon_ads_charts(
         for site_name in selected_sites
     )
     fetch_end = min(end + timedelta(days=6), site_today)
-    history_cutoff = site_today - timedelta(days=14)
+    history_cutoff = site_today - timedelta(days=AMAZON_HISTORY_FREEZE_DAYS)
     display_currency = "USD" if len(selected_sites) > 1 else "original"
     periods = amazon_periods(start, fetch_end, "周") if start <= fetch_end else []
     estimated_requests = sum(
@@ -7571,6 +7617,9 @@ async def amazon_dashboard(
             requested_currency,
             asin_mapping,
             force_refresh=refresh,
+            # Completed periods are frozen like the ads chart so historical
+            # date ranges open without another round of LingXing requests.
+            history_cutoff=today - timedelta(days=AMAZON_HISTORY_FREEZE_DAYS),
         )
     except httpx.HTTPStatusError as exc:
         raise HTTPException(status_code=502, detail=f"产品表现请求失败：HTTP {exc.response.status_code}") from exc
