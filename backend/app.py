@@ -4031,6 +4031,43 @@ def amazon_ads_chart_history_read(cache_key: str) -> list[dict[str, Any]] | None
         return None
 
 
+def amazon_ads_chart_history_read_many(
+    cache_keys: list[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """Return frozen payloads for several periods with one database query.
+
+    A daily view of a historical range needs one payload per day. Reading them
+    one by one spent a database round trip per period; this keeps a long
+    history view close to a single-read latency. Missing or malformed entries
+    are absent from the result so the caller falls back to LingXing for them.
+    """
+
+    unique_keys = list(dict.fromkeys(cache_keys))
+    if not unique_keys:
+        return {}
+    found: dict[str, list[dict[str, Any]]] = {}
+    try:
+        with session_factory()() as db:
+            rows = db.execute(
+                select(
+                    AmazonAdsChartWeeklyHistory.cache_key,
+                    AmazonAdsChartWeeklyHistory.payload,
+                ).where(AmazonAdsChartWeeklyHistory.cache_key.in_(unique_keys))
+            ).all()
+            for cache_key, payload in rows:
+                try:
+                    parsed = json.loads(payload)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(parsed, list):
+                    found[cache_key] = parsed
+    except Exception:
+        # Persistence is an optimization. If the store is temporarily
+        # unavailable, let every period fall back to its upstream request.
+        return {}
+    return found
+
+
 def amazon_ads_chart_history_write(
     cache_key: str,
     *,
@@ -4204,11 +4241,31 @@ async def _amazon_dashboard_periodic_fetch(
                             _amazon_cache[raw_cache_key] = (time.monotonic(), copy.deepcopy(rows))
                         return rows, complete
 
+                    # Frozen periods for this store are read in one query so a long
+                    # daily history does not pay a database round trip per day.
+                    history_keys_by_period: dict[tuple[date, date], str] = {}
+                    if history_cutoff is not None and not force_refresh:
+                        for _label, period_start, period_end in periods:
+                            if period_end <= history_cutoff:
+                                history_keys_by_period[(period_start, period_end)] = amazon_ads_chart_history_cache_key(
+                                    site_code,
+                                    sid_value,
+                                    period_start,
+                                    period_end,
+                                    asin_filter,
+                                    query_currency,
+                                    mapping_fingerprint,
+                                )
+                    frozen_history = (
+                        amazon_ads_chart_history_read_many(list(history_keys_by_period.values()))
+                        if history_keys_by_period else {}
+                    )
+
                     # The product-performance endpoint has a token bucket of 1.
                     # Query each natural dashboard period separately so every
                     # day/week/month receives the metrics belonging to it.
                     for period_label, period_start, period_end in periods:
-                        history_key: str | None = None
+                        history_key: str | None = history_keys_by_period.get((period_start, period_end))
                         # Periods that ended before the cutoff are frozen in the
                         # history store in every comparison mode; only an explicit
                         # refresh asks LingXing for them again.
@@ -4216,7 +4273,9 @@ async def _amazon_dashboard_periodic_fetch(
                             history_cutoff is not None
                             and period_end <= history_cutoff
                         )
-                        if should_persist_history:
+                        if should_persist_history and history_key is None:
+                            # Refresh path: the key is only needed to rewrite the
+                            # frozen payload after LingXing answers.
                             history_key = amazon_ads_chart_history_cache_key(
                                 site_code,
                                 sid_value,
@@ -4228,7 +4287,7 @@ async def _amazon_dashboard_periodic_fetch(
                             )
                         period_rows: list[dict[str, Any]] | None = None
                         if history_key is not None and not force_refresh:
-                            cached_history = amazon_ads_chart_history_read(history_key)
+                            cached_history = frozen_history.get(history_key)
                             if cached_history is not None:
                                 _record_performance_quality(
                                     performance_quality,

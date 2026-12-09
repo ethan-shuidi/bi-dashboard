@@ -2580,6 +2580,47 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         with history_db() as db:
             self.assertEqual(db.query(AmazonAdsChartWeeklyHistory).count(), 3)
 
+    def test_history_batch_read_loads_all_frozen_periods_with_one_query(self):
+        from sqlalchemy import event
+
+        database = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(database, tables=[AmazonAdsChartWeeklyHistory.__table__])
+        history_db = sessionmaker(bind=database, expire_on_commit=False)
+        statements: list[str] = []
+        event.listen(
+            database,
+            "before_cursor_execute",
+            lambda conn, cursor, statement, parameters, context, executemany: statements.append(statement),
+        )
+        rows = [{"asin": "B0TEST", "volume": 1}]
+
+        with patch("app.session_factory", new=lambda: history_db):
+            for index, day in enumerate((date(2026, 9, 1), date(2026, 9, 2), date(2026, 9, 3))):
+                app_module.amazon_ads_chart_history_write(
+                    f"key-{index}",
+                    site_code="US",
+                    sid=101,
+                    week_start=day,
+                    week_end=day,
+                    currency="USD",
+                    rows=rows,
+                )
+            statements.clear()
+            found = app_module.amazon_ads_chart_history_read_many(
+                ["key-0", "key-2", "missing-key"]
+            )
+
+        self.assertEqual(set(found), {"key-0", "key-2"})
+        self.assertEqual(found["key-0"], rows)
+        self.assertEqual(
+            len([statement for statement in statements if statement.lstrip().upper().startswith("SELECT")]),
+            1,
+        )
+
     def test_dashboard_route_freezes_completed_periods_like_the_ads_chart(self):
         periodic = AsyncMock(return_value={"rows": [], "data_quality": {}})
         environment = {
