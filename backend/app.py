@@ -28,6 +28,7 @@ from fastapi import Body, FastAPI, Header, HTTPException, Query
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy import (
     Boolean,
     Column,
@@ -967,7 +968,8 @@ class AmazonAdsChartWeeklyHistory(Base):
     week_start = Column(Date, nullable=False)
     week_end = Column(Date, nullable=False)
     currency = Column(String(12), nullable=False, default="")
-    payload = Column(Text, nullable=False)
+    # One store-period of raw LingXing rows can exceed MySQL's 64KB TEXT limit.
+    payload = Column(Text().with_variant(LONGTEXT, "mysql"), nullable=False)
     row_count = Column(Integer, nullable=False, default=0)
     fetched_at = Column(DateTime(timezone=True), nullable=False)
 
@@ -3112,6 +3114,28 @@ def migrate_shared_edit_metadata(engine) -> None:
             existing_tables.add(table)
 
 
+def widen_amazon_history_payload(engine) -> None:
+    """Let frozen period payloads exceed MySQL's 64KB TEXT limit.
+
+    One store-period of raw LingXing rows can be larger than TEXT. MySQL then
+    rejects the write ("Data too long") and the frozen history never fills.
+    create_all() does not alter existing tables, so widen the column once.
+    """
+
+    if engine.dialect.name != "mysql":
+        return
+    table = AmazonAdsChartWeeklyHistory.__tablename__
+    with engine.begin() as connection:
+        inspector = sql_inspect(connection)
+        if table not in inspector.get_table_names():
+            return
+        for column in inspector.get_columns(table):
+            if column["name"] == "payload" and not isinstance(column["type"], LONGTEXT):
+                connection.execute(text(f"ALTER TABLE {table} MODIFY COLUMN payload LONGTEXT NOT NULL"))
+                print("amazon history payload column widened to LONGTEXT", flush=True)
+                return
+
+
 def database_url() -> str:
     url = os.environ.get("DATABASE_URL", "").strip()
     if not url:
@@ -3129,6 +3153,7 @@ def engine():
         _engine = create_engine(url, pool_pre_ping=True, pool_recycle=300)
         _session_factory = sessionmaker(bind=_engine, expire_on_commit=False)
         Base.metadata.create_all(_engine)
+        widen_amazon_history_payload(_engine)
         initialize_amazon_data_source_mappings(_engine)
         migrate_amazon_monthly_targets(_engine)
         migrate_shared_edit_metadata(_engine)
@@ -4061,9 +4086,10 @@ def amazon_ads_chart_history_read_many(
                     continue
                 if isinstance(parsed, list):
                     found[cache_key] = parsed
-    except Exception:
+    except Exception as exc:
         # Persistence is an optimization. If the store is temporarily
         # unavailable, let every period fall back to its upstream request.
+        print(f"amazon history batch read failed: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
         return {}
     return found
 
@@ -4107,8 +4133,11 @@ def amazon_ads_chart_history_write(
                 row.fetched_at = utcnow()
             db.commit()
         return True
-    except Exception:
-        # Never replace a good live result with a persistence-layer failure.
+    except Exception as exc:
+        # Never replace a good live result with a persistence-layer failure,
+        # but make the failure visible instead of silently never filling.
+        origin = getattr(exc, "orig", exc)
+        print(f"amazon history write failed: {type(exc).__name__}: {str(origin)[:200]}", flush=True)
         return False
 
 

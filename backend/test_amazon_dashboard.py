@@ -2580,6 +2580,34 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         with history_db() as db:
             self.assertEqual(db.query(AmazonAdsChartWeeklyHistory).count(), 3)
 
+    def test_history_store_keeps_payloads_larger_than_mysql_text(self):
+        database = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(database, tables=[AmazonAdsChartWeeklyHistory.__table__])
+        history_db = sessionmaker(bind=database, expire_on_commit=False)
+        big_rows = [{"asin": f"B0BIG{index}", "volume": 1, "note": "x" * 2000} for index in range(40)]
+
+        with patch("app.session_factory", new=lambda: history_db):
+            # Outside MySQL the widening step is a no-op and must not raise.
+            app_module.widen_amazon_history_payload(database)
+            written = app_module.amazon_ads_chart_history_write(
+                "big-payload",
+                site_code="US",
+                sid=101,
+                week_start=date(2026, 9, 1),
+                week_end=date(2026, 9, 1),
+                currency="USD",
+                rows=big_rows,
+            )
+            found = app_module.amazon_ads_chart_history_read_many(["big-payload"])
+
+        self.assertGreater(len(json.dumps(big_rows)), 65535)
+        self.assertTrue(written)
+        self.assertEqual(found["big-payload"], big_rows)
+
     def test_history_batch_read_loads_all_frozen_periods_with_one_query(self):
         from sqlalchemy import event
 
