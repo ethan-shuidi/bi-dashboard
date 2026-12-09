@@ -2580,6 +2580,74 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         with history_db() as db:
             self.assertEqual(db.query(AmazonAdsChartWeeklyHistory).count(), 3)
 
+    def test_cached_payloads_skip_the_typed_matrix_rescan(self):
+        asin = next(iter(ASIN_MAPPING["US"]))
+        product = ASIN_MAPPING["US"][asin]
+        performance = [{
+            "asin": asin, "volume": 1, "net_amount": 10, "spend": 2, "ad_sales_amount": 4, "clicks": 4226,
+            "ad_impressions_sp": 100, "shared_ad_impressions_sb": 20, "shared_ad_impressions_sbv": 10, "ad_impressions_sd": 5,
+            "ad_clicks_sp": 3239, "ad_clicks_sb": 417, "ad_clicks_sbv": 100, "ad_clicks_sd": 470,
+            "ads_sp_sales_volume_quantity": 30, "shared_ads_sb_sales_volume_quantity": 4,
+            "shared_ads_sbv_sales_volume_quantity": 1, "ads_sd_sales_volume_quantity": 2,
+            "ad_order_quantity_sp": 29, "shared_ad_order_quantity_sb": 4,
+            "shared_ad_order_quantity_sbv": 1, "ad_order_quantity_sd": 2,
+        }]
+        database = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(database, tables=[AmazonAdsChartWeeklyHistory.__table__])
+        history_db = sessionmaker(bind=database, expire_on_commit=False)
+        scans: list[int] = []
+        real_scan = app_module.product_performance_typed_metrics_present
+
+        def counting_scan(row):
+            scans.append(1)
+            return real_scan(row)
+
+        async def fake_product_performance(*args):
+            _record_performance_quality(args[8], "mcp", True, None, performance)
+            return performance
+
+        def run(series):
+            with patch("app.fetch_product_performance", new=fake_product_performance), \
+                 patch("app.product_performance_typed_metrics_present", new=counting_scan), \
+                 patch("app.session_factory", new=lambda: history_db):
+                return asyncio.run(amazon_dashboard_periodic(
+                    "日", date(2026, 9, 4), date(2026, 9, 4), "美国",
+                    {series}, {product}, {"US": {"sid": 101}},
+                    history_cutoff=date(2026, 10, 1),
+                ))
+
+        series_a = "TN10系列（主链接）汇总"
+        series_b = "TN20系列（主链接）汇总"
+        series_c = "TN10系列（小链接）汇总"
+        original_cache = dict(_amazon_cache)
+        _amazon_cache.clear()
+        app_module._amazon_history_row_counts.clear()
+        try:
+            run(series_a)  # upstream fetch + freeze: the matrix is scanned
+            self.assertGreater(len(scans), 0)
+            scans.clear()
+            run(series_b)  # frozen payload with memoized counts: no rescan
+            self.assertEqual(scans, [])
+            _amazon_cache.clear()
+            run(series_c)  # frozen payload again: no rescan
+            self.assertEqual(scans, [])
+            # After a process restart the first frozen read scans once, then
+            # the counts are memoized again.
+            app_module._amazon_history_row_counts.clear()
+            run(series_b)
+            self.assertGreater(len(scans), 0)
+            scans.clear()
+            run(series_a)
+            self.assertEqual(scans, [])
+        finally:
+            _amazon_cache.clear()
+            _amazon_cache.update(original_cache)
+            app_module._amazon_history_row_counts.clear()
+
     def test_history_store_keeps_payloads_larger_than_mysql_text(self):
         database = create_engine(
             "sqlite://",

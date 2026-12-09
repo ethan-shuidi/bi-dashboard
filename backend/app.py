@@ -3727,12 +3727,22 @@ async def fetch_product_performance(
         _record_performance_quality(quality, "mcp", True, None, rows)
     return rows
 
+def _performance_row_counts(rows: list[dict[str, Any]]) -> tuple[int, int]:
+    """Count raw rows and rows that carry the complete typed ad matrix."""
+
+    return (
+        len(rows),
+        sum(product_performance_typed_metrics_present(row) for row in rows if isinstance(row, dict)),
+    )
+
+
 def _record_performance_quality(
     quality: dict[str, Any],
     source: str,
     mcp_ok: bool,
     error: str | None,
     rows: list[dict[str, Any]] | None = None,
+    counts: tuple[int, int] | None = None,
 ) -> None:
     quality.setdefault("sources", set()).add(source)
     quality.setdefault("errors", [])
@@ -3740,10 +3750,12 @@ def _record_performance_quality(
     if error:
         quality["errors"].append(str(error))
     if rows is not None:
-        quality["raw_rows"] = quality.get("raw_rows", 0) + len(rows)
-        quality["typed_rows"] = quality.get("typed_rows", 0) + sum(
-            product_performance_typed_metrics_present(row) for row in rows if isinstance(row, dict)
-        )
+        # Cached payloads carry their counts so a cache hit does not rescan
+        # every field of every row; the typed-matrix scan costs about 0.3s per
+        # period on the server and is identical for the same payload.
+        raw_count, typed_count = counts if counts is not None else _performance_row_counts(rows)
+        quality["raw_rows"] = quality.get("raw_rows", 0) + raw_count
+        quality["typed_rows"] = quality.get("typed_rows", 0) + typed_count
 
 
 def product_performance_typed_metrics_present(raw: dict[str, Any]) -> bool:
@@ -4056,6 +4068,12 @@ def amazon_ads_chart_history_read(cache_key: str) -> list[dict[str, Any]] | None
         return None
 
 
+# Row counts per frozen payload key. Frozen payloads are immutable until a
+# refresh rewrites them, so the typed-matrix scan runs once per payload.
+_amazon_history_row_counts: dict[str, tuple[int, int]] = {}
+AMAZON_HISTORY_ROW_COUNT_MEMO_LIMIT = 20000
+
+
 def amazon_ads_chart_history_read_many(
     cache_keys: list[str],
 ) -> dict[str, list[dict[str, Any]]]:
@@ -4237,8 +4255,8 @@ async def _amazon_dashboard_periodic_fetch(
                     async def fetch_period_upstream(
                         period_start: date,
                         period_end: date,
-                    ) -> tuple[list[dict[str, Any]], bool]:
-                        """Return one store-period payload and whether it is complete.
+                    ) -> tuple[list[dict[str, Any]], bool, tuple[int, int]]:
+                        """Return one store-period payload, whether it is complete, and its row counts.
 
                         The raw payload is cached under the store/dates/ASIN/currency
                         key, so a series-filter change, a comparison toggle or
@@ -4250,8 +4268,8 @@ async def _amazon_dashboard_periodic_fetch(
                         )
                         cached = None if force_refresh else _amazon_cache.get(raw_cache_key)
                         if cached is not None and time.monotonic() - cached[0] < AMAZON_CACHE_TTL_SECONDS:
-                            _record_performance_quality(performance_quality, "mcp", True, None, cached[1])
-                            return copy.deepcopy(cached[1]), True
+                            _record_performance_quality(performance_quality, "mcp", True, None, cached[1], counts=cached[2])
+                            return copy.deepcopy(cached[1]), True, cached[2]
                         local_quality: dict[str, Any] = {}
                         if asin_filter == []:
                             # This is a deliberate empty ASIN scope, not an upstream
@@ -4266,9 +4284,10 @@ async def _amazon_dashboard_periodic_fetch(
                             )
                         merge_performance_quality(performance_quality, local_quality)
                         complete = bool(_performance_data_quality(local_quality).get("complete"))
+                        counts = (int(local_quality.get("raw_rows", 0) or 0), int(local_quality.get("typed_rows", 0) or 0))
                         if complete:
-                            _amazon_cache[raw_cache_key] = (time.monotonic(), copy.deepcopy(rows))
-                        return rows, complete
+                            _amazon_cache[raw_cache_key] = (time.monotonic(), copy.deepcopy(rows), counts)
+                        return rows, complete, counts
 
                     # Frozen periods for this store are read in one query so a long
                     # daily history does not pay a database round trip per day.
@@ -4318,22 +4337,32 @@ async def _amazon_dashboard_periodic_fetch(
                         if history_key is not None and not force_refresh:
                             cached_history = frozen_history.get(history_key)
                             if cached_history is not None:
+                                counts = _amazon_history_row_counts.get(history_key)
+                                if counts is None:
+                                    probe: dict[str, Any] = {}
+                                    _record_performance_quality(probe, "mcp", True, None, cached_history)
+                                    counts = (int(probe.get("raw_rows", 0) or 0), int(probe.get("typed_rows", 0) or 0))
+                                    if len(_amazon_history_row_counts) >= AMAZON_HISTORY_ROW_COUNT_MEMO_LIMIT:
+                                        _amazon_history_row_counts.clear()
+                                    _amazon_history_row_counts[history_key] = counts
                                 _record_performance_quality(
                                     performance_quality,
                                     "mcp",
                                     True,
                                     None,
                                     cached_history,
+                                    counts=counts,
                                 )
                                 # Warm the short-lived raw cache so an expired entry
                                 # cannot trigger a redundant upstream call.
                                 _amazon_cache[amazon_performance_raw_cache_key(
                                     sid_value, period_start, period_end, asin_filter, query_currency,
-                                )] = (time.monotonic(), copy.deepcopy(cached_history))
+                                )] = (time.monotonic(), copy.deepcopy(cached_history), counts)
                                 period_rows = copy.deepcopy(cached_history)
                         if period_rows is None:
-                            period_rows, complete = await fetch_period_upstream(period_start, period_end)
+                            period_rows, complete, counts = await fetch_period_upstream(period_start, period_end)
                             if history_key is not None and complete:
+                                _amazon_history_row_counts[history_key] = counts
                                 amazon_ads_chart_history_write(
                                     history_key,
                                     site_code=site_code,
