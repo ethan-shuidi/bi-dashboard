@@ -55,11 +55,18 @@ const currencyOptions = [
 const expanded = ref(new Set())
 const summaryOnly = ref(false)
 const siteSummaryOnly = ref(false)
+const modelSummaryOnly = ref(false)
 watch(summaryOnly, (value) => {
   if (value && siteSummaryOnly.value) siteSummaryOnly.value = false
+  if (value && modelSummaryOnly.value) modelSummaryOnly.value = false
 })
 watch(siteSummaryOnly, (value) => {
   if (value && summaryOnly.value) summaryOnly.value = false
+  if (value && modelSummaryOnly.value) modelSummaryOnly.value = false
+})
+watch(modelSummaryOnly, (value) => {
+  if (value && summaryOnly.value) summaryOnly.value = false
+  if (value && siteSummaryOnly.value) siteSummaryOnly.value = false
 })
 const quickDatePreset = ref("previous-week")
 const quickDateOptions = [
@@ -160,6 +167,11 @@ const displaySeries = (value) => ({
   "TN20系列（主链接）汇总": "TN20（主）",
   "TN20系列（小链接）汇总": "TN20（小）",
 }[value] || value)
+// 型号取系列名前缀：TN10系列（主/小链接）汇总 → TN10；无法识别时原样返回。
+const seriesModel = (value) => {
+  const matched = String(value || "").match(/^(TN\d+)/)
+  return matched ? matched[1] : String(value || "")
+}
 const displayProduct = (value) => String(value || "")
   .replace(/系列（主链接）汇总/g, "（主）")
   .replace(/系列（小链接）汇总/g, "（小）")
@@ -438,8 +450,9 @@ function selectOnlySite(value) {
   handleSiteChange()
 }
 
-const showSiteSummary = computed(() => siteSummaryOnly.value && !summaryOnly.value)
-const showPeriodTotals = computed(() => summaryOnly.value || (!siteSummaryOnly.value && selectedSeries.value.length !== 1 && (site.value.length <= 1 || currency.value !== "original")))
+const showSiteSummary = computed(() => siteSummaryOnly.value && !summaryOnly.value && !modelSummaryOnly.value)
+const showModelSummary = computed(() => modelSummaryOnly.value && !summaryOnly.value && !siteSummaryOnly.value)
+const showPeriodTotals = computed(() => summaryOnly.value || (!siteSummaryOnly.value && !modelSummaryOnly.value && selectedSeries.value.length !== 1 && (site.value.length <= 1 || currency.value !== "original")))
 
 function rowHasMetricData(metrics) {
   return dataColumns.value.some((column) => {
@@ -498,6 +511,8 @@ const displayRows = computed(() => {
   const orderedPeriods = [...chronologicalPeriods].reverse()
   const visibleSites = site.value.length ? site.value : sites.value
   const visibleSeries = selectedSeries.value.length ? selectedSeries.value : seriesOptions
+  // 型号顺序沿用系列顺序：TN10（主）→ TN10（小）→ TN20（主）… 去重后得到 TN10 → TN20
+  const modelOrder = [...new Set(visibleSeries.map((item) => seriesModel(item)))]
   for (const periodInfo of orderedPeriods) {
     const period = periodInfo.label
     const siteMap = grouped.get(period) || new Map()
@@ -506,6 +521,40 @@ const displayRows = computed(() => {
     const siteSummaryRows = []
     for (const siteName of visibleSites) {
       const seriesMap = siteMap.get(siteName) || new Map()
+      if (showModelSummary.value) {
+        const siteDetails = [...seriesMap.values()].flat()
+        if (!siteDetails.length) continue
+        rangeDetails.push(...siteDetails)
+        const periodIndex = periodIndexByLabel.get(period)
+        const previousSiteRows = previousSiteByKey.get(`${periodIndex}|${siteName}`) || []
+        const detailsByModel = new Map()
+        for (const item of siteDetails) {
+          const model = seriesModel(item.series)
+          if (!detailsByModel.has(model)) detailsByModel.set(model, [])
+          detailsByModel.get(model).push(item)
+        }
+        const previousByModel = new Map()
+        for (const item of previousSiteRows) {
+          const model = seriesModel(item.series)
+          if (!previousByModel.has(model)) previousByModel.set(model, [])
+          previousByModel.get(model).push(item)
+        }
+        for (const model of modelOrder) {
+          const modelDetails = detailsByModel.get(model)
+          if (!modelDetails) continue
+          siteSummaryRows.push({
+            type: "model-total",
+            key: `${period}|model|${siteName}|${model}`,
+            period,
+            site: siteName,
+            series: model,
+            orderIndex: visibleSites.indexOf(siteName) * 1000 + modelOrder.indexOf(model),
+            metrics: aggregate(modelDetails),
+            previousMetrics: showComparison.value ? aggregate(previousByModel.get(model) || []) : null,
+          })
+        }
+        continue
+      }
       if (showSiteSummary.value) {
         const siteDetails = [...seriesMap.values()].flat()
         if (!siteDetails.length) continue
@@ -518,6 +567,7 @@ const displayRows = computed(() => {
           period,
           site: siteName,
           series: "站点汇总",
+          orderIndex: visibleSites.indexOf(siteName),
           metrics: aggregate(siteDetails),
           previousMetrics: showComparison.value ? aggregate(previousSiteRows) : null,
         })
@@ -559,13 +609,13 @@ const displayRows = computed(() => {
         })
       }
     }
-    if (showSiteSummary.value && sortState.value.direction !== "reset") {
+    if ((showSiteSummary.value || showModelSummary.value) && sortState.value.direction !== "reset") {
       siteSummaryRows.sort((left, right) => compareSortable(
         left.metrics[sortState.value.key],
         right.metrics[sortState.value.key],
         sortState.value.direction,
-        visibleSites.indexOf(left.site),
-        visibleSites.indexOf(right.site),
+        left.orderIndex,
+        right.orderIndex,
       ))
     }
     if (siteSummaryRows.length) periodRows.push(...siteSummaryRows)
@@ -579,16 +629,18 @@ const displayRows = computed(() => {
   // 按站点汇总且出现多个站点时，底部补一行跨站点的总体汇总；日维度沿用“上述日期汇总”。
   const siteTotalSites = new Set(result.filter((row) => row.type === "site-total").map((row) => row.site))
   const showSiteRangeTotal = showSiteSummary.value && comparison.value !== "日" && siteTotalSites.size > 1
-  if (comparison.value === "日" || showSiteRangeTotal) {
+  const modelTotalModels = new Set(result.filter((row) => row.type === "model-total").map((row) => row.series))
+  const showModelRangeTotal = showModelSummary.value && comparison.value !== "日" && modelTotalModels.size > 1
+  if (comparison.value === "日" || showSiteRangeTotal || showModelRangeTotal) {
     const previousRangeDetails = [...previousDetailsByIndex.values()].flat()
     const rangeMetrics = aggregate(rangeDetails)
     if (rowHasMetricData(rangeMetrics)) {
       result.push({
         type: "range-total",
-        key: showSiteRangeTotal ? "selected-periods|sites|total" : "selected-days|total",
+        key: showSiteRangeTotal ? "selected-periods|sites|total" : showModelRangeTotal ? "selected-periods|models|total" : "selected-days|total",
         period: "",
         site: "",
-        series: showSiteRangeTotal ? "全部站点汇总" : "上述日期汇总",
+        series: showSiteRangeTotal ? "全部站点汇总" : showModelRangeTotal ? "全部型号汇总" : "上述日期汇总",
         metrics: rangeMetrics,
         previousMetrics: showComparison.value ? aggregate(previousRangeDetails) : null,
       })
@@ -598,7 +650,9 @@ const displayRows = computed(() => {
     ? result.filter((row) => row.type === "period-total" || row.type === "range-total")
     : siteSummaryOnly.value
       ? result.filter((row) => row.type === "site-total" || row.type === "range-total")
-      : result
+      : modelSummaryOnly.value
+        ? result.filter((row) => row.type === "model-total" || row.type === "range-total")
+        : result
   const displayedPeriods = new Set()
   for (const row of summaryRows) {
     row.periodFirst = !displayedPeriods.has(row.period)
@@ -1025,8 +1079,7 @@ onBeforeUnmount(() => {
         <label><span>产品</span><el-select v-model="selectedProducts" multiple collapse-tags collapse-tags-tooltip placeholder="全部产品" @change="load"><el-option v-for="item in productOptions" :key="item" :label="displayProduct(item)" :value="item"><template #default><span class="amazon-filter-option-label">{{ displayProduct(item) }}</span><button type="button" class="amazon-only-filter-button" @mousedown.stop.prevent @click.stop.prevent="selectOnlyProduct(item)">仅筛选此项</button></template></el-option></el-select></label>
       </div>
       <div class="amazon-filter-group amazon-filter-view" aria-label="查看方式">
-        <label class="amazon-summary-only-filter"><span>查看方式</span><span class="amazon-checkbox-control"><input v-model="summaryOnly" type="checkbox" />仅查看汇总</span></label>
-        <label class="amazon-summary-only-filter"><span>汇总方式</span><span class="amazon-checkbox-control"><input v-model="siteSummaryOnly" type="checkbox" />按站点汇总</span></label>
+        <label class="amazon-summary-only-filter"><span>查看方式：</span><span class="amazon-checkbox-control"><input v-model="summaryOnly" type="checkbox" />仅查看汇总</span><span class="amazon-checkbox-control"><input v-model="modelSummaryOnly" type="checkbox" />按型号汇总</span><span class="amazon-checkbox-control"><input v-model="siteSummaryOnly" type="checkbox" />按站点汇总</span></label>
       </div>
     </section>
      <section class="amazon-table-panel"><div class="amazon-panel-head"><div><span class="section-label">产品经营数据</span><h2>系列与产品汇总</h2></div><div class="amazon-panel-actions"><small>全部系列 · 全部产品 · {{ selectedSiteLabel }} · {{ currencyLabel }} · {{ comparison }}汇总</small><label class="comparison-toggle" title="对比上一同长度区间"><input v-model="showComparison" type="checkbox" @change="load"><span>查看环比</span></label><button ref="columnConfigButton" class="column-config-button" type="button" @click="toggleColumnConfig" :aria-expanded="columnConfigOpen" aria-controls="amazon-column-config"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h16M4 19h16"/><circle cx="8" cy="5" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="19" r="2"/></svg><span>列配置</span></button><button class="table-refresh-button" type="button" @click="refreshData" :disabled="loading" aria-label="刷新数据" title="重新抓取数据"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.9-4M4 5v5h5M4 13a8 8 0 0 0 14.9 4M20 19v-5h-5"/></svg><span>刷新</span></button><Teleport to="body"><div v-if="columnConfigOpen" id="amazon-column-config" class="column-config-panel column-config-panel-floating" role="dialog" aria-label="列配置" :style="{ top: `${columnConfigPosition.top}px`, left: `${columnConfigPosition.left}px` }"><div class="column-config-title"><strong>列配置</strong><span>可隐藏或显示数据列</span></div><div class="column-config-list"><button v-for="column in dataColumns" :key="column.key" type="button" class="column-config-item" @click="toggleColumn(column)"><span>{{ column.label }}</span><svg viewBox="0 0 24 24" :class="{ 'is-hidden': !column.visible }" aria-hidden="true"><path d="M2.5 12s3.5-6 9.5-6 9.5 6-9.5 6-9.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/><path v-if="!column.visible" d="m4 4 16 16"/></svg></button></div></div></Teleport></div></div>

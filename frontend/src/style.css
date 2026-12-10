@@ -507,7 +507,12 @@
 .amazon-table tr.site-total td,
 .amazon-table tr.site-total td.period-cell,
 .amazon-table tr.site-total td.site-cell,
-.amazon-table tr.site-total td.series-cell {
+.amazon-table tr.site-total td.series-cell,
+/* 按型号汇总行：与站点汇总同一层级 */
+.amazon-table tr.model-total td,
+.amazon-table tr.model-total td.period-cell,
+.amazon-table tr.model-total td.site-cell,
+.amazon-table tr.model-total td.series-cell {
   background: #fff !important;
   color: #1f2937 !important;
   border-top: 1px solid #9ca3af !important;
