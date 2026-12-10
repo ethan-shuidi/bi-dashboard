@@ -84,8 +84,8 @@ const quickDateOptions = [
   { key: "previous-year", label: "去年" },
 ]
 
-const seriesOptions = ["TN10系列（主链接）汇总", "TN10系列（小链接）汇总", "TN20系列（主链接）汇总", "TN20系列（小链接）汇总"]
-const productOptions = ["TN10-主链接-黑色", "TN10-主链接-银色", "TN10-主链接-橙色", "TN10-小链接-黑色", "TN10-小链接-银色", "TN10-小链接-橙色", "TN20-主链接-黑色", "TN20-主链接-银色", "TN20-主链接-红", "TN20-小链接-黑色", "TN20-小链接-银色", "TN20-小链接-樱桃红"]
+const seriesOptions = ["TN10系列（主链接）汇总", "TN10系列（小链接）汇总", "TN20系列（主链接）汇总", "TN20系列（小链接）汇总", "TN20壳套"]
+const productOptions = ["TN10-主链接-黑色", "TN10-主链接-银色", "TN10-主链接-橙色", "TN10-小链接-黑色", "TN10-小链接-银色", "TN10-小链接-橙色", "TN20-主链接-黑色", "TN20-主链接-银色", "TN20-主链接-红", "TN20-小链接-黑色", "TN20-小链接-银色", "TN20-小链接-樱桃红", "TN20壳套"]
 const sites = ref(["美国"])
 const siteOrder = ["美国", "日本", "德国", "英国", "法国", "加拿大", "澳洲", "西班牙", "意大利", "荷兰", "比利时", "墨西哥", "爱尔兰", "波兰", "瑞典"]
 
@@ -167,10 +167,11 @@ const displaySeries = (value) => ({
   "TN20系列（主链接）汇总": "TN20（主）",
   "TN20系列（小链接）汇总": "TN20（小）",
 }[value] || value)
-// 型号取系列名前缀：TN10系列（主/小链接）汇总 → TN10；无法识别时原样返回。
+// 型号 = 系列名去掉“系列（主/小链接）汇总”后缀：TN10系列（主链接）汇总 → TN10；
+// 没有该后缀的系列（如配件 TN20壳套）型号与系列同名，不会并入 TN20。
 const seriesModel = (value) => {
-  const matched = String(value || "").match(/^(TN\d+)/)
-  return matched ? matched[1] : String(value || "")
+  const name = String(value || "")
+  return name.replace(/系列（(?:主|小)链接）汇总$/, "") || name
 }
 const displayProduct = (value) => String(value || "")
   .replace(/系列（主链接）汇总/g, "（主）")

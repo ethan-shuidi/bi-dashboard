@@ -30,6 +30,7 @@ const modelOptions = [
   { label: "全部型号", value: "ALL" },
   { label: "TN10", value: "TN10" },
   { label: "TN20", value: "TN20" },
+  { label: "TN20壳套", value: "TN20壳套" },
 ]
 const site = ref("全部站点")
 const siteOptions = ["全部站点", "欧洲", "美国", "日本", "德国", "英国", "法国", "加拿大", "澳洲", "西班牙", "意大利", "荷兰", "比利时", "墨西哥", "爱尔兰", "波兰", "瑞典"]

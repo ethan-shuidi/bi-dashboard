@@ -11,6 +11,7 @@ const modelOptions = [
   { label: "全部型号", value: "ALL" },
   { label: "TN10", value: "TN10" },
   { label: "TN20", value: "TN20" },
+  { label: "TN20壳套", value: "TN20壳套" },
 ]
 const quickRangeOptions = [
   { label: "前5周", value: 5 },

@@ -591,19 +591,27 @@ class LingXingMCPMetadata:
     schema_version: str
     tool_version_id: int
     catalog_version: str
+# 配件型号：型号 / 系列 / 产品同名。ASIN 由“数据源”看板逐站点填写，
+# 填好后自动进入各看板的产品归类与型号汇总。
+AMAZON_CASE_MODEL = "TN20壳套"
+AMAZON_CASE_SERIES = "TN20壳套"
+AMAZON_CASE_PRODUCT = "TN20壳套"
+
 AMAZON_SERIES = [
     "TN10系列（主链接）汇总",
     "TN10系列（小链接）汇总",
     "TN20系列（主链接）汇总",
     "TN20系列（小链接）汇总",
+    AMAZON_CASE_SERIES,
 ]
 AMAZON_PRODUCTS = [
     "TN10-主链接-黑色", "TN10-主链接-银色", "TN10-主链接-橙色",
     "TN10-小链接-黑色", "TN10-小链接-银色", "TN10-小链接-橙色",
     "TN20-主链接-黑色", "TN20-主链接-银色", "TN20-主链接-红",
     "TN20-小链接-黑色", "TN20-小链接-银色", "TN20-小链接-樱桃红",
+    AMAZON_CASE_PRODUCT,
 ]
-AMAZON_SALES_MODELS = ("TN10", "TN20")
+AMAZON_SALES_MODELS = ("TN10", "TN20", AMAZON_CASE_MODEL)
 AMAZON_SALES_ALL_MODEL = "ALL"
 AMAZON_SALES_MODEL_CHOICES = (AMAZON_SALES_ALL_MODEL, *AMAZON_SALES_MODELS)
 AMAZON_SALES_ALL_SITES = "全部站点"
@@ -1267,6 +1275,8 @@ async def lingxing_access_token(invalid_token: str | None = None) -> str:
 
 
 def amazon_data_source_model(product: str) -> str:
+    if product == AMAZON_CASE_PRODUCT:
+        return AMAZON_CASE_MODEL
     return "TN10" if product.startswith("TN10-") else "TN20" if product.startswith("TN20-") else ""
 
 
@@ -1504,6 +1514,8 @@ def initialize_amazon_data_source_mappings(engine) -> None:
 def amazon_series(product: str | None) -> str | None:
     if not product:
         return None
+    if product == AMAZON_CASE_PRODUCT:
+        return AMAZON_CASE_SERIES
     if product.startswith("TN10-主链接"):
         return AMAZON_SERIES[0]
     if product.startswith("TN10-小链接"):
@@ -1517,6 +1529,8 @@ def amazon_series(product: str | None) -> str | None:
 
 def amazon_sales_series_model(series: str) -> str:
     """Return the target-dashboard model that owns a campaign series."""
+    if series == AMAZON_CASE_SERIES:
+        return AMAZON_CASE_MODEL
     if series.startswith("TN10"):
         return "TN10"
     if series.startswith("TN20"):
@@ -1557,8 +1571,13 @@ def amazon_sales_scope(model: str) -> tuple[set[str], set[str]]:
         series = {amazon_series(product) for product in products}
         series.discard(None)
         return products, series
-    prefix = f"{model}-"
-    products = {product for product in AMAZON_PRODUCTS if product.startswith(prefix)}
+    if model == AMAZON_CASE_MODEL:
+        # The accessory model has no "-"-separated variants: model, series and
+        # product share one name.
+        products = {AMAZON_CASE_PRODUCT}
+    else:
+        prefix = f"{model}-"
+        products = {product for product in AMAZON_PRODUCTS if product.startswith(prefix)}
     series = {amazon_series(product) for product in products}
     series.discard(None)
     return products, series

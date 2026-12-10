@@ -278,6 +278,13 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
             for site_code, products in ASIN_MAPPING.items():
                 for asin, product in products.items():
                     self.assertEqual(by_key[(site_code, product)].asin, asin)
+            # The accessory model has no default ASIN: every site gets one
+            # empty, editable row whose model and series share the product name.
+            for site_name in AMAZON_SITE_ORDER:
+                case_row = by_key[(AMAZON_SITE_CODES[site_name], app_module.AMAZON_CASE_PRODUCT)]
+                self.assertIsNone(case_row.asin)
+                self.assertEqual(case_row.model, app_module.AMAZON_CASE_MODEL)
+                self.assertEqual(case_row.series, app_module.AMAZON_CASE_SERIES)
 
             # A deliberately cleared cloud value must not be restored by a
             # later process restart; only genuinely missing catalog rows seed.
@@ -287,7 +294,10 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
 
         app_module.initialize_amazon_data_source_mappings(database)
         with Session(database) as db:
-            self.assertEqual(len(list(db.scalars(app_module.select(AmazonDataSourceMapping)))), 180)
+            self.assertEqual(
+                len(list(db.scalars(app_module.select(AmazonDataSourceMapping)))),
+                len(AMAZON_SITE_ORDER) * len(AMAZON_PRODUCTS),
+            )
             cleared = db.scalar(app_module.select(AmazonDataSourceMapping).where(
                 AmazonDataSourceMapping.site_code == "US",
                 AmazonDataSourceMapping.product == "TN10-主链接-黑色",
@@ -348,7 +358,7 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
             initial = client.get("/api/amazon/data-source/mappings")
             self.assertEqual(initial.status_code, 200)
             body = initial.json()
-            self.assertEqual(len(body["rows"]), 180)
+            self.assertEqual(len(body["rows"]), len(AMAZON_SITE_ORDER) * len(AMAZON_PRODUCTS))
             self.assertTrue(body["data_quality"]["consistent"])
 
             base_version = body["edit"]["updated_at"]
@@ -1998,6 +2008,25 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
             amazon_dashboard_selected_sites([""])
         with self.assertRaisesRegex(ValueError, "不支持的 Amazon 站点"):
             amazon_dashboard_selected_sites(["火星"])
+
+    def test_tn20_case_is_its_own_model_series_and_product(self):
+        # 型号 / 系列 / 产品同名，并且不会被并入 TN20。
+        self.assertIn(app_module.AMAZON_CASE_PRODUCT, AMAZON_PRODUCTS)
+        self.assertIn(app_module.AMAZON_CASE_SERIES, AMAZON_SERIES)
+        self.assertIn(app_module.AMAZON_CASE_MODEL, app_module.AMAZON_SALES_MODEL_CHOICES)
+        self.assertEqual(amazon_series(app_module.AMAZON_CASE_PRODUCT), app_module.AMAZON_CASE_SERIES)
+        self.assertEqual(app_module.amazon_data_source_model(app_module.AMAZON_CASE_PRODUCT), app_module.AMAZON_CASE_MODEL)
+        self.assertEqual(app_module.amazon_sales_series_model(app_module.AMAZON_CASE_SERIES), app_module.AMAZON_CASE_MODEL)
+        self.assertEqual(
+            amazon_sales_scope(app_module.AMAZON_CASE_MODEL),
+            ({app_module.AMAZON_CASE_PRODUCT}, {app_module.AMAZON_CASE_SERIES}),
+        )
+        tn20_products, tn20_series = amazon_sales_scope("TN20")
+        self.assertNotIn(app_module.AMAZON_CASE_PRODUCT, tn20_products)
+        self.assertNotIn(app_module.AMAZON_CASE_SERIES, tn20_series)
+        all_products, all_series = amazon_sales_scope(AMAZON_SALES_ALL_MODEL)
+        self.assertIn(app_module.AMAZON_CASE_PRODUCT, all_products)
+        self.assertIn(app_module.AMAZON_CASE_SERIES, all_series)
 
     def test_sales_dashboard_all_model_scope_includes_every_product(self):
         products, series = amazon_sales_scope(AMAZON_SALES_ALL_MODEL)
