@@ -2,6 +2,7 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { fetchWithDashboardAuth } from "./dashboardAuth"
 import { loadDashboardRuntimeOnce } from "./dashboardRuntime"
+import { markDashboardBoardFinished } from "./dashboardLoadOrder"
 import DashboardState from "./DashboardState.vue"
 const AmazonAdsCharts = defineAsyncComponent(() => import("./AmazonAdsCharts.vue"))
 const AmazonPlanBoard = defineAsyncComponent(() => import("./AmazonPlanBoard.vue"))
@@ -984,7 +985,10 @@ async function load(forceRefresh = false) {
     if (requestSeq !== dashboardRequestSeq) return
     error.value = e.message || "数据加载失败"
   } finally {
-    if (requestSeq === dashboardRequestSeq) loading.value = false
+    if (requestSeq === dashboardRequestSeq) {
+      loading.value = false
+      markDashboardBoardFinished("summary")
+    }
   }
 }
 
@@ -1100,8 +1104,8 @@ onBeforeUnmount(() => {
       <Teleport to="body"><div v-if="breakdownOpenKey && breakdownRow && breakdownColumn" class="ad-breakdown-popover ad-breakdown-popover-floating" role="tooltip" :style="{ top: `${breakdownPosition.top}px`, left: `${breakdownPosition.left}px` }" @mouseenter="keepBreakdownOpen" @mouseleave="scheduleCloseBreakdown"><strong>{{ breakdownColumn.label }}明细</strong><span v-for="adType in adBreakdownTypes" :key="adType.key"><b>{{ adType.label }}</b><em>{{ breakdownValue(breakdownRow.metrics, breakdownColumn.key, adType.key) }}</em></span><small v-if="!breakdownHasData(breakdownRow.metrics)">暂无四类广告明细</small></div></Teleport>
     </section>
     </section>
-    <AmazonAdsCharts :api-base="apiBase" />
     <AmazonStrategyBoard :api-base="apiBase" />
+    <AmazonAdsCharts :api-base="apiBase" />
     <AmazonPlanBoard :api-base="apiBase" plan-type="ad" />
      <div v-if="copyMessage" class="amazon-copy-toast" role="status" aria-live="polite">{{ copyMessage }}</div>
    </div>

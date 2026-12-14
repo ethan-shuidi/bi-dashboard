@@ -1195,6 +1195,49 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         self.assertEqual(results, [{"value": 42}] * 3)
         self.assertEqual(set(used_keys), {"primary-test-key", "secondary-test-key", "tertiary-test-key"})
 
+    def test_concurrent_boards_only_use_their_own_key_lane(self):
+        async def scenario():
+            success = mcp_response({"success": True, "data": {"value": 42}})
+            used_keys: dict[str, list[str]] = {"summary": [], "strategy": []}
+
+            class RecordingClient:
+                async def post(self, _url, **kwargs):
+                    lane = app_module._lingxing_dashboard_lane.get()
+                    used_keys.setdefault(lane, []).append(kwargs["headers"]["X-Mcp-Key"])
+                    await asyncio.sleep(0)
+                    return success
+
+            async def board(lane, requests):
+                with app_module.lingxing_dashboard_lane(lane):
+                    await asyncio.gather(*[
+                        lingxing_mcp_raw("action", {"lane": lane, "index": index}, RecordingClient())
+                        for index in range(requests)
+                    ])
+
+            # Both boards are loading at the same time, as on page open.
+            await asyncio.gather(board("summary", 4), board("strategy", 4))
+            return used_keys
+
+        environment = {
+            "LINGXING_MCP_KEY": "primary-test-key",
+            "LINGXING_MCP_KEY2": "secondary-test-key",
+            "LINGXING_MCP_KEY3": "tertiary-test-key",
+        }
+        with patch.dict(os.environ, environment), \
+             patch.object(app_module, "LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS", 0.0):
+            try:
+                used_keys = asyncio.run(scenario())
+            finally:
+                reset_mcp_test_state()
+
+        # The summary board never touches the strategy key while the strategy
+        # board is still loading, and the strategy board never touches the
+        # summary keys. Within a lane the first free key serves the request.
+        self.assertTrue(set(used_keys["summary"]) <= {"primary-test-key", "secondary-test-key"})
+        self.assertEqual(set(used_keys["strategy"]), {"tertiary-test-key"})
+        self.assertEqual(len(used_keys["summary"]), 4)
+        self.assertEqual(len(used_keys["strategy"]), 4)
+
     def test_mcp_lock_lets_foreground_dashboard_overtake_background_chart_calls(self):
         success = mcp_response({"success": True, "data": {"value": 42}})
         order: list[str] = []
@@ -2010,6 +2053,72 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
             amazon_dashboard_selected_sites([""])
         with self.assertRaisesRegex(ValueError, "不支持的 Amazon 站点"):
             amazon_dashboard_selected_sites(["火星"])
+
+    def test_dashboard_key_lanes_split_keys_and_lend_idle_ones(self):
+        digests = ["aaaa", "bbbb", "cccc"]
+        lanes = app_module._lingxing_lane_activity
+        original = dict(lanes)
+        try:
+            # Page open: both boards are loading, each keeps its own keys.
+            lanes.update({"summary": 1, "strategy": 1})
+            self.assertEqual(app_module._lingxing_lane_keys(digests, "summary"), ["aaaa", "bbbb"])
+            self.assertEqual(app_module._lingxing_lane_keys(digests, "strategy"), ["cccc"])
+            self.assertEqual(app_module._lingxing_lane_keys(digests, "chart"), [])
+
+            # The strategy board finished first: its key is lent to the summary.
+            lanes.update({"summary": 1, "strategy": 0})
+            self.assertEqual(app_module._lingxing_lane_keys(digests, "summary"), ["aaaa", "bbbb", "cccc"])
+            self.assertEqual(app_module._lingxing_lane_keys(digests, "chart"), [])
+
+            # The summary board finished first instead: its keys are lent to strategy.
+            lanes.update({"summary": 0, "strategy": 1})
+            self.assertEqual(app_module._lingxing_lane_keys(digests, "strategy"), ["cccc", "aaaa", "bbbb"])
+            self.assertEqual(app_module._lingxing_lane_keys(digests, "chart"), [])
+
+            # Both boards are idle: the chart may use every key.
+            lanes.update({"summary": 0, "strategy": 0})
+            self.assertEqual(app_module._lingxing_lane_keys(digests, "chart"), digests)
+            self.assertEqual(app_module._lingxing_lane_keys(digests, "summary"), ["aaaa", "bbbb", "cccc"])
+        finally:
+            lanes.clear()
+            lanes.update(original)
+
+    def test_dashboard_key_lane_context_counts_inflight_requests(self):
+        lanes = app_module._lingxing_lane_activity
+        original = dict(lanes)
+        try:
+            self.assertEqual(app_module._lingxing_dashboard_lane.get(), "")
+            with app_module.lingxing_dashboard_lane("summary"):
+                self.assertEqual(app_module._lingxing_dashboard_lane.get(), "summary")
+                self.assertEqual(lanes["summary"], original["summary"] + 1)
+                with app_module.lingxing_dashboard_lane("strategy"):
+                    self.assertEqual(lanes["strategy"], original["strategy"] + 1)
+                self.assertEqual(lanes["strategy"], original["strategy"])
+            self.assertEqual(lanes["summary"], original["summary"])
+            # The counter is released even when the body raises.
+            with self.assertRaises(ValueError):
+                with app_module.lingxing_dashboard_lane("chart"):
+                    raise ValueError("boom")
+            self.assertEqual(lanes["summary"], original["summary"])
+            self.assertEqual(lanes["strategy"], original["strategy"])
+        finally:
+            lanes.clear()
+            lanes.update(original)
+
+    def test_single_key_degrades_every_lane_to_that_key(self):
+        lanes = app_module._lingxing_lane_activity
+        original = dict(lanes)
+        try:
+            lanes.update({"summary": 1, "strategy": 1})
+            for lane in ("summary", "strategy"):
+                self.assertEqual(app_module._lingxing_lane_keys(["only"], lane), ["only"])
+            # With one key both boards still share it; only the chart keeps waiting.
+            self.assertEqual(app_module._lingxing_lane_keys(["only"], "chart"), [])
+            lanes.update({"summary": 0, "strategy": 0})
+            self.assertEqual(app_module._lingxing_lane_keys(["only"], "chart"), ["only"])
+        finally:
+            lanes.clear()
+            lanes.update(original)
 
     def test_tn20_case_is_its_own_model_series_and_product(self):
         # 型号 / 系列 / 产品同名，并且不会被并入 TN20。

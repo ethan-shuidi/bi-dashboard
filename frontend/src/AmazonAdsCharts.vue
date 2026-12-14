@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { fetchWithDashboardAuth } from "./dashboardAuth"
 import DashboardState from "./DashboardState.vue"
 import WeekPicker from "./WeekPicker.vue"
+import { whenDashboardBoardsReady } from "./dashboardLoadOrder"
 
 const props = defineProps({ apiBase: { type: String, default: "" } })
 
@@ -22,6 +23,8 @@ const site = ref("美国")
 const model = ref("TN10")
 const quickRange = ref(5)
 const loading = ref(false)
+const awaitingBoards = ref(false)
+let stopWaitingForBoards = null
 const error = ref("")
 const data = ref(null)
 const backgroundStatus = ref("")
@@ -163,6 +166,8 @@ function syncQuickRange() {
 
 async function load({ refresh = false, poll = false } = {}) {
   if (!props.apiBase) return
+  // A filter change is an explicit user action: stop waiting for the boards.
+  if (awaitingBoards.value) stopWaitingForBoards?.()
   clearPollTimer()
   if (!poll) chartPollDelay = 3000
   const requestSeq = ++chartRequestSeq
@@ -334,7 +339,20 @@ onMounted(async () => {
   }
   await nextTick()
   ;[salesChartElement.value, conversionChartElement.value, trafficChartElement.value].filter(Boolean).forEach((element) => resizeObserver?.observe(element))
-  await load()
+  // First load waits for the summary and strategy boards so the chart lane does
+  // not contend with them for LingXing keys. Later filter changes load at once.
+  awaitingBoards.value = true
+  const start = () => {
+    awaitingBoards.value = false
+    stopWaitingForBoards = null
+    if (chartRequestSeq > 0) return
+    void load()
+  }
+  const cancel = whenDashboardBoardsReady(start)
+  stopWaitingForBoards = () => {
+    cancel?.()
+    awaitingBoards.value = false
+  }
   document.addEventListener("visibilitychange", handleVisibilityChange)
 })
 
@@ -361,6 +379,7 @@ watch(endWeek, (value) => {
 watch(() => [props.apiBase, startWeek.value, endWeek.value, site.value, model.value], () => load())
 
 onBeforeUnmount(() => {
+  stopWaitingForBoards?.()
   clearPollTimer()
   document.removeEventListener("visibilitychange", handleVisibilityChange)
   resizeObserver?.disconnect()
@@ -390,6 +409,7 @@ onBeforeUnmount(() => {
     <DashboardState v-if="error" class="ads-chart-state" state="error" title="广告周度图表加载失败" :message="error" />
     <DashboardState v-else-if="backgroundStatus && !hasChartData" class="ads-chart-state" state="loading" title="正在同步领星产品表现数据" :message="backgroundStatus" />
     <DashboardState v-else-if="dataQualityNotice && !hasChartData" class="ads-chart-state" state="warning" title="广告周度图表数据不完整" :message="dataQualityNotice" />
+    <DashboardState v-else-if="awaitingBoards" class="ads-chart-state" state="loading" title="广告周度图表排队中" message="正在等待系列与产品汇总、广告策略看板加载完成，随后自动开始。" />
     <DashboardState v-else-if="loading && !rows.length" class="ads-chart-state" state="loading" title="正在同步领星产品表现数据" message="正在读取产品表现与广告指标，请稍候。" />
     <DashboardState v-else-if="!rows.length" class="ads-chart-state" state="empty" title="当前周度范围暂无数据" message="可调整开始周、结束周、站点或型号后重新加载。" />
     <div v-else-if="backgroundStatus || dataQualityNotice" class="ads-chart-background" role="status">{{ [backgroundStatus, dataQualityNotice].filter(Boolean).join(" ") }}</div>

@@ -277,6 +277,73 @@ def _lingxing_upstream_priority() -> int:
     if priority == 0 and _amazon_background_fetch.get():
         return 1
     return priority
+
+
+# ---------------------------------------------------------------------------
+# LingXing key lanes
+#
+# When a dashboard page opens, three boards want the same rate-limited MCP
+# keys. Give each board its own lane so the first two boards load in parallel
+# with a predictable share of the keys, and lend idle keys to whichever board
+# is still working:
+#
+#   summary  (系列与产品汇总)  -> first two keys
+#   strategy (广告策略看板)    -> remaining keys
+#   chart    (广告周度图表)    -> only after the two boards above are idle
+#
+# A lane with no in-flight request lends all of its keys, so whichever board
+# finishes first frees its keys for the other one. With a single configured
+# key every lane degrades to that key and only the chart still waits.
+# ---------------------------------------------------------------------------
+_lingxing_dashboard_lane: ContextVar[str] = ContextVar("lingxing_dashboard_lane", default="")
+_lingxing_lane_activity: dict[str, int] = {"summary": 0, "strategy": 0}
+_lingxing_lane_activity_lock = asyncio.Lock()
+LINGXING_SUMMARY_LANE_KEYS = 2
+LINGXING_MCP_LANE_WAIT_SECONDS = float(
+    os.environ.get("LINGXING_MCP_LANE_WAIT_SECONDS", "900")
+)
+
+
+@contextmanager
+def lingxing_dashboard_lane(lane: str):
+    """Mark upstream calls with a board and keep its in-flight counter."""
+
+    if lane not in ("summary", "strategy", "chart"):
+        yield
+        return
+    token = _lingxing_dashboard_lane.set(lane)
+    if lane in _lingxing_lane_activity:
+        _lingxing_lane_activity[lane] += 1
+    try:
+        yield
+    finally:
+        if lane in _lingxing_lane_activity:
+            _lingxing_lane_activity[lane] = max(0, _lingxing_lane_activity[lane] - 1)
+        _lingxing_dashboard_lane.reset(token)
+
+
+def _lingxing_lane_keys(digests: list[str], lane: str) -> list[str]:
+    """Return the key digests a lane may use right now, most preferred first."""
+
+    if not digests:
+        return []
+    if lane == "chart":
+        # Regardless of how many keys exist, the chart waits for both boards.
+        boards_busy = _lingxing_lane_activity["summary"] or _lingxing_lane_activity["strategy"]
+        return [] if boards_busy else list(digests)
+    if len(digests) == 1:
+        return list(digests)
+    summary_keys = digests[:LINGXING_SUMMARY_LANE_KEYS]
+    strategy_keys = digests[LINGXING_SUMMARY_LANE_KEYS:]
+    if lane == "summary":
+        owned = summary_keys
+        borrowed = strategy_keys if not _lingxing_lane_activity["strategy"] else []
+    elif lane == "strategy":
+        owned = strategy_keys
+        borrowed = summary_keys if not _lingxing_lane_activity["summary"] else []
+    else:
+        return list(digests)
+    return owned + borrowed
 _xiyou_keyword_dashboard_scope: ContextVar[bool] = ContextVar(
     "xiyou_keyword_dashboard_scope",
     default=False,
@@ -509,7 +576,10 @@ AMAZON_CACHE_TTL_SECONDS = 600
 # Periods that ended more than this many days ago are frozen in the history
 # store; only an explicit refresh asks LingXing for them again.
 AMAZON_HISTORY_FREEZE_DAYS = 14
-AMAZON_ADS_CHART_BACKGROUND_REQUEST_THRESHOLD = 12
+# The chart lane may queue behind the summary and strategy boards, so even a
+# moderately sized range returns a preparation status immediately and the
+# browser polls for the result instead of holding one gateway request.
+AMAZON_ADS_CHART_BACKGROUND_REQUEST_THRESHOLD = 4
 AMAZON_ADS_CHART_JOB_RESULT_TTL_SECONDS = 600
 LINGXING_STORE_CACHE_TTL_SECONDS = 900
 LINGXING_STORE_FAILURE_CACHE_TTL_SECONDS = float(
@@ -5074,55 +5144,110 @@ async def lingxing_mcp_raw(
         "params": {"name": operation, "arguments": arguments},
     }
     priority = _lingxing_upstream_priority()
+    lane = _lingxing_dashboard_lane.get()
     attempt = 0
     exhausted_keys: set[str] = set()
 
     async def reserve_key() -> tuple[str, str, PriorityAsyncLock]:
-        async with _lingxing_mcp_key_selection_lock:
-            now = time.monotonic()
-            available = []
-            for index, (digest, key) in enumerate(keys):
-                if digest in exhausted_keys:
-                    continue
-                state = _lingxing_mcp_key_states.setdefault(
-                    digest,
-                    {"last_call": 0.0, "cooldown_until": 0.0, "invalid_until": 0.0, "queued": 0},
-                )
-                if now < float(state.get("invalid_until", 0.0)) or now < float(state.get("cooldown_until", 0.0)):
-                    continue
-                available.append(
-                    (
-                        max(0.0, float(state["last_call"]) + LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS - now),
-                        int(state.get("queued", 0)),
-                        index,
+        nonlocal lane
+        # A board may only use its own lane; an idle lane lends its keys. When
+        # no permitted key is ready, release the selection lock, wait briefly
+        # and look again. The chart lane relies on this to start only after the
+        # two boards in front of it have gone idle.
+        deadline = time.monotonic() + LINGXING_MCP_LANE_WAIT_SECONDS
+        while True:
+            async with _lingxing_mcp_key_selection_lock:
+                now = time.monotonic()
+                lane_digests = _lingxing_lane_keys([digest for digest, _ in keys], lane)
+                lane_rank = {digest: rank for rank, digest in enumerate(lane_digests)}
+                available = []
+                for index, (digest, key) in enumerate(keys):
+                    if digest in exhausted_keys or digest not in lane_rank:
+                        continue
+                    state = _lingxing_mcp_key_states.setdefault(
                         digest,
-                        key,
+                        {"last_call": 0.0, "cooldown_until": 0.0, "invalid_until": 0.0, "queued": 0},
                     )
-                )
-            if not available:
-                invalid_active = [
-                    state for state in _lingxing_mcp_key_states.values()
-                    if now < float(state.get("invalid_until", 0.0) or 0.0)
-                ]
-                if invalid_active and len(invalid_active) == len(keys):
-                    raise RuntimeError("LingXing MCP request failed: 所有 MCP Key 均无效或已失效")
-                retry_after = min(
-                    (
-                        float(state.get("cooldown_until", 0.0) or 0.0)
-                        for state in _lingxing_mcp_key_states.values()
-                        if now < float(state.get("cooldown_until", 0.0) or 0.0)
-                    ),
-                    default=now,
-                ) - now
-                raise RuntimeError(
-                    "LingXing MCP request failed: 认证请求过于频繁，"
-                    f"全部通道冷却中，最早约 {max(0.0, retry_after):.0f} 秒后可重试"
-                )
-            _, _, _, digest, key = min(available)
-            state = _lingxing_mcp_key_states[digest]
-            state["queued"] = int(state.get("queued", 0)) + 1
-            lock = _lingxing_mcp_key_locks.setdefault(digest, PriorityAsyncLock())
-            return digest, key, lock
+                    if now < float(state.get("invalid_until", 0.0)) or now < float(state.get("cooldown_until", 0.0)):
+                        continue
+                    available.append(
+                        (
+                            # Load balance first (sooner free, fewer queued), and
+                            # only break ties by lane preference. Preferring the
+                            # lane rank first would serialize every request on
+                            # the first key of the lane.
+                            max(0.0, float(state["last_call"]) + LINGXING_MCP_MIN_REQUEST_INTERVAL_SECONDS - now),
+                            int(state.get("queued", 0)),
+                            lane_rank[digest],
+                            index,
+                            digest,
+                            key,
+                        )
+                    )
+                if available:
+                    _, _, _, _, digest, key = min(available)
+                    state = _lingxing_mcp_key_states[digest]
+                    state["queued"] = int(state.get("queued", 0)) + 1
+                    lock = _lingxing_mcp_key_locks.setdefault(digest, PriorityAsyncLock())
+                    return digest, key, lock
+                boards_busy = _lingxing_lane_activity["summary"] or _lingxing_lane_activity["strategy"]
+                # Unlaned callers keep the original contract: when every channel
+                # is cooling down, surface the rate limit at once. Only boards
+                # that take part in the page-open schedule wait for a lane.
+                if not lane:
+                    invalid_active = [
+                        state for state in _lingxing_mcp_key_states.values()
+                        if now < float(state.get("invalid_until", 0.0) or 0.0)
+                    ]
+                    if invalid_active and len(invalid_active) == len(keys):
+                        raise RuntimeError("LingXing MCP request failed: 所有 MCP Key 均无效或已失效")
+                    retry_after = min(
+                        (
+                            float(state.get("cooldown_until", 0.0) or 0.0)
+                            for state in _lingxing_mcp_key_states.values()
+                            if now < float(state.get("cooldown_until", 0.0) or 0.0)
+                        ),
+                        default=now,
+                    ) - now
+                    raise RuntimeError(
+                        "LingXing MCP request failed: 认证请求过于频繁，"
+                        f"全部通道冷却中，最早约 {max(0.0, retry_after):.0f} 秒后可重试"
+                    )
+                # Every permitted key is cooling down. Borrow from an idle lane
+                # when that gives this request a key it has not tried yet.
+                if lane in ("summary", "strategy"):
+                    extra = [
+                        digest for digest in _lingxing_lane_keys([digest for digest, _ in keys], "")
+                        if digest not in lane_digests and digest not in exhausted_keys
+                    ]
+                    if extra:
+                        lane = ""
+                        continue
+                if lane == "chart" and boards_busy and time.monotonic() < deadline:
+                    pass  # keep waiting for the boards in front
+                elif time.monotonic() >= deadline:
+                    invalid_active = [
+                        state for state in _lingxing_mcp_key_states.values()
+                        if now < float(state.get("invalid_until", 0.0) or 0.0)
+                    ]
+                    if invalid_active and len(invalid_active) == len(keys):
+                        raise RuntimeError("LingXing MCP request failed: 所有 MCP Key 均无效或已失效")
+                    retry_after = min(
+                        (
+                            float(state.get("cooldown_until", 0.0) or 0.0)
+                            for state in _lingxing_mcp_key_states.values()
+                            if now < float(state.get("cooldown_until", 0.0) or 0.0)
+                        ),
+                        default=now,
+                    ) - now
+                    raise RuntimeError(
+                        "LingXing MCP request failed: 认证请求过于频繁，"
+                        f"全部通道冷却中，最早约 {max(0.0, retry_after):.0f} 秒后可重试"
+                    )
+                wait_seconds = 0.25
+            # Sleep outside the selection lock so finishing requests can update
+            # lane activity and lend their keys.
+            await asyncio.sleep(wait_seconds)
 
     while True:
         digest, key, lock = await reserve_key()
@@ -5908,6 +6033,26 @@ async def amazon_strategy_board_payload(
 ) -> dict[str, Any]:
     """Public strategy fetch with identical-request coalescing."""
 
+    # Every strategy-board caller shares one LingXing key lane. While this
+    # request is running the lane keeps its own keys; once the board goes idle
+    # the keys are lent to the summary board (and the other way round).
+    with lingxing_dashboard_lane("strategy"):
+        return await _amazon_strategy_board_payload_impl(
+            start_date, end_date, selected_sites, sid_map, store_rows,
+            selected_store_sids, selected_series, refresh,
+        )
+
+
+async def _amazon_strategy_board_payload_impl(
+    start_date: date,
+    end_date: date,
+    selected_sites: list[str],
+    sid_map: dict[str, Any],
+    store_rows: list[dict[str, Any]] | None = None,
+    selected_store_sids: set[str] | None = None,
+    selected_series: set[str] | None = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
     sites = amazon_dashboard_selected_sites([str(value) for value in selected_sites])
     stores = {str(value) for value in (selected_store_sids or set()) if str(value).strip()}
     series = None if selected_series is None else set(selected_series)
@@ -7334,21 +7479,24 @@ async def _amazon_ads_chart_job(
     background_token = _amazon_background_fetch.set(True)
     try:
         async with _amazon_ads_chart_job_gate:
-            state["result"] = await amazon_dashboard_periodic(
-                "周",
-                start,
-                fetch_end,
-                selected_sites,
-                selected_series,
-                products,
-                sid_map,
-                store_rows,
-                display_currency,
-                asin_mapping,
-                force_refresh=force_refresh,
-                history_cutoff=history_cutoff,
-                upstream_priority=2,
-            )
+            # The chart lane gets a key only while the summary and strategy
+            # boards are idle, so it loads after them without blocking either.
+            with lingxing_dashboard_lane("chart"):
+                state["result"] = await amazon_dashboard_periodic(
+                    "周",
+                    start,
+                    fetch_end,
+                    selected_sites,
+                    selected_series,
+                    products,
+                    sid_map,
+                    store_rows,
+                    display_currency,
+                    asin_mapping,
+                    force_refresh=force_refresh,
+                    history_cutoff=history_cutoff,
+                    upstream_priority=2,
+                )
     except BaseException as exc:
         state["error"] = str(exc)
         state["error_type"] = type(exc).__name__
@@ -7463,21 +7611,24 @@ async def amazon_ads_charts(
         if refresh:
             _amazon_ads_chart_refresh_invalidate(cache_key)
         try:
-            periodic = await amazon_dashboard_periodic(
-                "周",
-                start,
-                fetch_end,
-                selected_sites,
-                selected_series,
-                products,
-                sid_map,
-                store_rows,
-                display_currency,
-                asin_mapping,
-                force_refresh=refresh,
-                history_cutoff=history_cutoff,
-                upstream_priority=2,
-            )
+            # Same lane rule as the background job: the chart waits until the
+            # summary and strategy boards are idle before it takes a key.
+            with lingxing_dashboard_lane("chart"):
+                periodic = await amazon_dashboard_periodic(
+                    "周",
+                    start,
+                    fetch_end,
+                    selected_sites,
+                    selected_series,
+                    products,
+                    sid_map,
+                    store_rows,
+                    display_currency,
+                    asin_mapping,
+                    force_refresh=refresh,
+                    history_cutoff=history_cutoff,
+                    upstream_priority=2,
+                )
         except httpx.HTTPError as exc:
             raise HTTPException(
                 status_code=502,
@@ -7745,23 +7896,25 @@ async def amazon_dashboard(
         print(f"amazon-dashboard store-list error: {type(exc).__name__}: {exc}", flush=True)
         raise HTTPException(status_code=502, detail=f"领星店铺列表获取失败：{type(exc).__name__}") from exc
     asin_mapping = amazon_data_source_mapping_snapshot()
+    # The summary board owns the first two LingXing keys while it is loading.
     try:
-        return await amazon_dashboard_periodic(
-            comparison,
-            start_date,
-            end_date,
-            selected_sites,
-            selected_series,
-            selected_products,
-            sid_map,
-            store_rows,
-            requested_currency,
-            asin_mapping,
-            force_refresh=refresh,
-            # Completed periods are frozen like the ads chart so historical
-            # date ranges open without another round of LingXing requests.
-            history_cutoff=today - timedelta(days=AMAZON_HISTORY_FREEZE_DAYS),
-        )
+        with lingxing_dashboard_lane("summary"):
+            return await amazon_dashboard_periodic(
+                comparison,
+                start_date,
+                end_date,
+                selected_sites,
+                selected_series,
+                selected_products,
+                sid_map,
+                store_rows,
+                requested_currency,
+                asin_mapping,
+                force_refresh=refresh,
+                # Completed periods are frozen like the ads chart so historical
+                # date ranges open without another round of LingXing requests.
+                history_cutoff=today - timedelta(days=AMAZON_HISTORY_FREEZE_DAYS),
+            )
     except httpx.HTTPStatusError as exc:
         raise HTTPException(status_code=502, detail=f"产品表现请求失败：HTTP {exc.response.status_code}") from exc
     except RuntimeError as exc:

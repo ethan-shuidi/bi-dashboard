@@ -4,6 +4,7 @@ import { apiWithDashboardAuth, chooseEditConflictAction, fetchWithDashboardAuth,
 import zhCn from "element-plus/es/locale/lang/zh-cn"
 import WeekPicker from "./WeekPicker.vue"
 import DashboardState from "./DashboardState.vue"
+import { markDashboardBoardFinished } from "./dashboardLoadOrder"
 
 const props = defineProps({ apiBase: { type: String, default: "" } })
 const SITE_ORDER = ["美国", "日本", "德国", "英国", "法国", "加拿大", "澳洲", "西班牙", "意大利", "荷兰", "比利时", "墨西哥", "爱尔兰", "波兰", "瑞典"]
@@ -377,6 +378,7 @@ async function load() {
   } finally {
     if (requestSeq === strategyRequestSeq) {
       loading.value = false
+      markDashboardBoardFinished("strategy")
       await nextTick()
       resizeAllNotes()
     }
