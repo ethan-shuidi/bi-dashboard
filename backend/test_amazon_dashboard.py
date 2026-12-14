@@ -716,7 +716,9 @@ class AmazonDashboardPeriodTests(unittest.TestCase):
         with patch.dict(os.environ, environment):
             result = app_module.status()
 
-        self.assertEqual(result["amazon_mcp_pool"]["configured_channels"], 3)
+        # MCP-named keys plus the generic API_KEY2/3 compatibility channels;
+        # API_KEY4 is not a compatibility name and stays out of the pool.
+        self.assertEqual(result["amazon_mcp_pool"]["configured_channels"], 5)
         serialized = json.dumps(result, ensure_ascii=False)
         self.assertNotIn("primary-secret-value", serialized)
         self.assertNotIn("secondary-secret-value", serialized)

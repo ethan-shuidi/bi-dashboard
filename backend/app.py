@@ -4693,6 +4693,11 @@ def lingxing_mcp_keys() -> list[str]:
         os.environ.get("LINGXING_MCP_KEY2", "").strip(),
         os.environ.get("LINGXING_MCP_KEY3", "").strip(),
         os.environ.get("LINGXING_MCP_KEY4", "").strip(),
+        # Compatibility with keys saved under the generic API-key names. The
+        # pool validates every channel on its first call: an invalid channel is
+        # put on cooldown and skipped without affecting the valid ones.
+        os.environ.get("LINGXING_API_KEY2", "").strip(),
+        os.environ.get("LINGXING_API_KEY3", "").strip(),
     ]
     return list(dict.fromkeys(value for value in values if value))
 
